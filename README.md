@@ -12,18 +12,24 @@ Herramientas para estudiar el uso de GitHub Agentic Workflows (`gh-aw`):
   `.md` ↔ `.lock.yml` y genera reportes Markdown de ejecuciones.
   Ver [instrucciones](scripts/README.md).
 - [`scripts/repo_fetch_issues.py`](scripts/repo_fetch_issues.py): descarga los
-  issues de uno o varios repositorios (`repos.json`, `--repo`, filtros) en
-  bruto, página por página, y guarda solo las respuestas crudas en
+  issues de uno o varios repositorios (`repos.json`, `--repo`, `--csv`, filtros)
+  en bruto, página por página, y guarda solo las respuestas crudas en
   `issues/{dueño}__{repo}/raw/`.
 - [`scripts/repo_filter_issues.py`](scripts/repo_filter_issues.py): separa los
-  issues de las páginas crudas en `issue_{número}.json` por repositorio y genera
-  `filtered_issues/agentic_issues.csv` con los issues relacionados con `gh-aw`,
-  según título, descripción, etiquetas y CI/CD, sin consultar la API.
+  issues de las páginas crudas en `issue_{número}.json` por repositorio, guarda
+  copias de solo los issues de `gh-aw` en `filtered_issues/{dueño}__{repo}/` y
+  genera `filtered_issues/agentic_issues.csv`. Filtra solo título, descripción
+  y etiquetas; las keywords se pueden reemplazar con `--keywords` (por ejemplo,
+  `scripts/keywords.csv`). Sin consultar la API.
   Ver [instrucciones](scripts/README.md).
 - [`scripts/repo_analyze_issues.py`](scripts/repo_analyze_issues.py): clasifica
   los issues filtrados por origen (automático de `gh-aw` o humano), tipo de
   problema, causa probable y resolución. Genera `analysis/issues_enriched.csv`
   y `analysis/summary.md`. Ver [instrucciones](scripts/README.md).
+- [`scripts/repo_split_tool_usage.py`](scripts/repo_split_tool_usage.py): lee un
+  CSV de repositorios y separa los que usan la herramienta de los que no según
+  `tool_usage_detected`, generando `repo_list/repos_with_tool.csv`. Ver
+  [instrucciones](scripts/README.md).
 
 ```bash
 # Opción A: crear .env en la raíz con GITHUB_TOKEN=ghp_...
@@ -42,11 +48,20 @@ python scripts/repo_fetch_issues.py --repos-file repos.json
 python scripts/repo_fetch_issues.py --repo PowerShell/vscode-powershell
 python scripts/repo_fetch_issues.py --repos-file repos.json --limit 10
 
+# Repositorios desde un CSV cualquiera
+python scripts/repo_fetch_issues.py --csv repo_list/repos_with_tool.csv
+
 # Separar los issues de raw/ en JSON individuales y filtrarlos
 python scripts/repo_filter_issues.py
 
+# Usar una lista de keywords propia
+python scripts/repo_filter_issues.py --keywords scripts/keywords.csv
+
 # Analizar los issues filtrados y generar reportes en analysis/
 python scripts/repo_analyze_issues.py
+
+# Separar los repositorios que usan la herramienta de los que no
+python scripts/repo_split_tool_usage.py
 
 # Elegir un subconjunto antes de gastar llamadas (quitar --dry-run para ejecutar)
 python scripts/repo_scan_actions.py batch --repos-file repos.json --org PowerShell --limit 5 --dry-run

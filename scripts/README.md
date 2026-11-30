@@ -1,6 +1,6 @@
 # Scripts de `gh-aw`
 
-Cinco scripts separados:
+Seis scripts separados:
 
 - [`repo_search_agentic.py`](repo_search_agentic.py): descubre repositorios que
   usan **GitHub Agentic Workflows** (`gh-aw`) y genera `repos.json`. Con
@@ -12,18 +12,23 @@ Cinco scripts separados:
   los repositorios en bruto, página por página, y guarda únicamente la respuesta
   cruda en `issues/{dueño}__{repo}/raw/`. No genera CSV ni JSON individuales.
 - [`repo_filter_issues.py`](repo_filter_issues.py): lee las páginas crudas,
-  separa cada issue en `issue_{número}.json` dentro de su repositorio y filtra
-  los relacionados con `gh-aw` usando título, descripción, etiquetas y
-  referencias al pipeline de CI/CD, sin consultar la API.
+  separa cada issue en `issue_{número}.json` dentro de su repositorio y guarda
+  también en `filtered_issues/{dueño}__{repo}/` una copia de solo los issues
+  relacionados con `gh-aw`, además del CSV combinado. Filtra por título,
+  descripción y etiquetas, con keywords propias mediante `--keywords`, sin
+  consultar la API.
 - [`repo_analyze_issues.py`](repo_analyze_issues.py): enriquece los issues
   filtrados con datos de la API y los clasifica por origen (automático de
   `gh-aw` o humano), tipo de problema, causa probable y forma de resolución.
+- [`repo_split_tool_usage.py`](repo_split_tool_usage.py): lee un CSV de
+  repositorios y separa los que usan la herramienta de los que no según
+  `tool_usage_detected`, sin consultar la API.
 
 `repo_scan_actions.py`, `repo_fetch_issues.py` y `repo_analyze_issues.py`
 reutilizan el cliente de GitHub y la carga de tokens de
 `repo_search_agentic.py`, por lo que los scripts deben estar en el mismo
-directorio. `repo_filter_issues.py` trabaja solo con los JSON/CSV locales y no
-necesita token.
+directorio. `repo_filter_issues.py` y `repo_split_tool_usage.py` trabajan solo
+con los JSON/CSV locales y no necesitan token.
 
 ## Requisitos
 
@@ -37,8 +42,9 @@ necesita token.
 - Un token de GitHub para la búsqueda de código. `repo_search_agentic.py` lo
   necesita para la Code Search API; `repo_scan_actions.py`, `repo_fetch_issues.py`
   y `repo_analyze_issues.py` lo usan para consultar repositorios, Actions e
-  issues con un límite mayor. `repo_filter_issues.py` no necesita token: trabaja
-  con los JSON/CSV ya guardados. Los scripts lo leen, en este orden:
+  issues con un límite mayor. `repo_filter_issues.py` y
+  `repo_split_tool_usage.py` no necesitan token: trabajan con los JSON/CSV ya
+  guardados. Los scripts lo leen, en este orden:
   1. `--token`
   2. `--env-file` (o la variable `GH_AW_ENV_FILE`), si se indica
   3. el archivo `.env` del directorio actual o de la raíz del repositorio
@@ -268,6 +274,10 @@ python scripts/repo_fetch_issues.py \
 python scripts/repo_fetch_issues.py \
   --repos-file repos.json --limit 10
 
+# Repositorios desde cualquier CSV (por ejemplo, los que sí usan la herramienta)
+python scripts/repo_fetch_issues.py \
+  --csv repo_list/repos_with_tool.csv
+
 # N repositorios al azar, de forma reproducible
 python scripts/repo_fetch_issues.py \
   --repos-file repos.json --sample 10 --seed 42
@@ -286,10 +296,24 @@ python scripts/repo_fetch_issues.py \
   --repos-file repos.json --org PowerShell --limit 5 --dry-run
 ```
 
-`--repo` es repetible y puede combinarse con `--repos-file`; si se usa solo, no
-carga `repos.json`. Sin `--repo` ni `--repos-file`, se lee `repos.json`.
-`--only`, `--exclude`, `--org`, `--limit`, `--sample` y `--seed` funcionan igual
-que en `repo_scan_actions.py batch`.
+`--repo` es repetible y puede combinarse con `--repos-file` y `--csv`; si se usa
+solo, no carga `repos.json`. Sin ninguna de esas tres opciones, se lee
+`repos.json`. `--only`, `--exclude`, `--org`, `--limit`, `--sample` y `--seed`
+funcionan igual que en `repo_scan_actions.py batch`.
+
+Con `--csv ARCHIVO.csv` se leen repositorios desde cualquier CSV, sin importar
+las demás columnas. La detección automática acepta:
+
+- una columna con el nombre completo: `repo_full_name`, `full_name`, `repo`,
+  `repository`, etc.;
+- dos columnas separadas: `repo_owner` + `repo_name`, `owner` + `repo`, etc.;
+- una sola columna con valores `owner/repo`, URLs de GitHub o rutas `.git`,
+  aunque el encabezado tenga otro nombre (o no haya encabezado).
+
+También se reconocen CSV separados por `;`, `,` o tabulador y con BOM. Si la
+detección automática no encuentra el nombre del repositorio, se puede forzar la
+columna con `--csv-column NOMBRE`. `--csv` es acumulativo con `--repo` y
+`--repos-file`, y respeta todos los filtros y `--dry-run`.
 
 Cada repositorio se guarda en su propia carpeta dentro de `issues/`, con el
 nombre `{dueño}__{repo}`:
@@ -345,6 +369,9 @@ python scripts/repo_filter_issues.py --source json
 # Usar solo los CSV históricos
 python scripts/repo_filter_issues.py --source csv
 
+# Reemplazar las keywords por las de un archivo (CSV, TXT o JSON)
+python scripts/repo_filter_issues.py --keywords scripts/keywords.csv
+
 # Incluir también términos generales de CI/CD
 python scripts/repo_filter_issues.py --include-pipeline
 
@@ -361,24 +388,40 @@ python scripts/repo_filter_issues.py \
 
 `repo_filter_issues.py` completa el trabajo de `repo_fetch_issues.py`: lee las
 páginas de `raw/`, descarta pull requests, deduplica por número de issue y escribe
-un `issue_{número}.json` por issue en la carpeta del repositorio:
+un `issue_{número}.json` por issue en la carpeta del repositorio. Además guarda
+en `filtered_issues/` una copia de solo los issues que coinciden con el filtro,
+agrupados por repositorio:
 
 ```text
-issues/PowerShell__vscode-powershell/
+issues/PowerShell__vscode-powershell/     (todos los issues)
 ├── raw/
 │   ├── page_0001.json
 │   └── page_0002.json
 ├── issue_123.json
 └── issue_124.json
+
+filtered_issues/                         (solo agentic workflows)
+├── agentic_issues.csv
+└── PowerShell__vscode-powershell/
+    └── issue_123.json
 ```
 
 Si se procesan todas las páginas de un repositorio sin errores, se eliminan los
 `issue_*.json` que ya no correspondan a ningún issue. Si solo se procesa un
 subconjunto (por ejemplo, una página concreta), los JSON existentes se conservan.
+Lo mismo vale para las copias filtradas: al reprocesar todas las páginas se
+quitan las que ya no coinciden.
 
 La salida por defecto es `filtered_issues/agentic_issues.csv`, en su propia
-carpeta, para no mezclarla con los datos originales de `issues/`. Se puede
-cambiar con `--out`.
+carpeta, para no mezclarla con los datos originales de `issues/`. Las copias
+filtradas van a `filtered_issues/{dueño}__{repo}/issue_{número}.json`, al lado
+del CSV. `--out` cambia la ruta del CSV y también la carpeta base de las copias;
+`--filtered-json-dir DIR` permite indicar otra base. Con `--no-filtered-json` se
+omiten las copias y solo se escribe el CSV.
+
+Cada copia filtrada es el JSON completo del issue más el campo `coincidencias`,
+con las mismas señales que aparecen en la columna del CSV. Así se pueden analizar
+solo los issues de agentic workflows sin recorrer el resto.
 
 El filtro usa por defecto `--source auto`: procesa primero las páginas crudas,
 después los `issue_*.json` de repositorios sin `raw/` y por último los CSV
@@ -390,13 +433,44 @@ datos.
 `--source raw` lee solo `raw/page_*.json`; `--source json` lee solo los JSON
 individuales; `--source csv` lee solo los CSV históricos.
 
-El filtro busca, sin distinguir mayúsculas/minúsculas, en `titulo`,
-`descripcion` y `etiquetas`. Por defecto reconoce señales como `gh-aw`,
-`gh aw`, `agentic workflow`, `[aw]`, `.lock.yml` y `safe outputs`, además de
-labels como `gh-aw`, `agentic` o `agentic-workflows`. Con `--include-pipeline`
-suma `.github/workflows`, `github actions`, `workflow_dispatch`, `workflow run`,
+### Qué partes del issue se filtran
+
+La búsqueda **solo** usa estas tres partes del issue, sin distinguir
+mayúsculas/minúsculas:
+
+| Parte del issue | Campo del JSON | Campo del CSV | Cómo se usa |
+|---|---|---|---|
+| Título | `title` | `titulo` | Se busca cada keyword como subcadena |
+| Descripción/cuerpo | `body` | `descripcion` | Se busca cada keyword como subcadena |
+| Etiquetas | `labels[].name` | `etiquetas` | Se buscan keywords y, además, etiquetas específicas (`label:...`) |
+
+No se filtran comentarios, autor, fecha de creación ni estado: `state` solo se
+guarda como `salida` para información. Tampoco se consulta la API para obtener
+campos adicionales. Los pull requests se descartan antes del filtrado.
+
+Por defecto se reconocen señales como `gh-aw`, `gh aw`, `agentic workflow`,
+`[aw]`, `.lock.yml` y `safe outputs`, además de etiquetas como `gh-aw`,
+`agentic` o `agentic-workflows`. Con `--include-pipeline` se suman
+`.github/workflows`, `github actions`, `workflow_dispatch`, `workflow run`,
 `ci/cd` y `pipeline`.
 
+### Lista de keywords desde un archivo
+
+Con `--keywords ARCHIVO` se reemplazan las keywords por defecto por las del
+archivo. Se aceptan:
+
+- **CSV**: columna `keywords`/`keyword` (o `palabra_clave`, `termino`, `texto`);
+  columna opcional `labels`/`etiquetas`; o columna `tipo` con valores
+  `keyword`/`label` para indicar el destino de cada fila. El separador puede ser
+  `,`, `;` o tabulador. `scripts/keywords.csv` es un ejemplo de una sola columna.
+- **TXT**: una expresión por línea (también se separan por comas; las líneas que
+  empiezan con `#` se ignoran).
+- **JSON**: `{"keywords": [...], "labels": [...]}` o una lista de textos y/u
+  objetos con `keyword`, `label` y `tipo`.
+
+Si el archivo no tiene columna de etiquetas, los mismos términos se usan para
+revisar título, descripción y etiquetas. Las opciones `--keyword`, `--label` y
+`--include-pipeline` se suman encima de lo que venga del archivo.
 El CSV de salida conserva las columnas de entrada y agrega `coincidencias`, que
 indica qué palabra clave o etiqueta hizo coincidir cada issue. Si dos archivos
 de entrada contienen el mismo `link_issue`, se conserva una sola fila, con la
@@ -478,6 +552,38 @@ cuerpo (`No Safe Outputs Generated`, `Missing Data Reported`,
 `Lock File Out of Sync`, `Engine Failure`, etc.) y, si no encuentra ninguna,
 usa el título y las etiquetas. La columna `evidencia` permite auditar cada
 decisión; los casos con categoría `otro` conviene revisarlos a mano.
+
+### 7. Separar repositorios por uso de la herramienta
+
+`repo_split_tool_usage.py` lee un CSV de repositorios y filtra las filas según
+la columna `tool_usage_detected`. Con los valores por defecto lee
+`repo_list/data_filtered_2026.csv` y escribe
+`repo_list/repos_with_tool.csv`, conservando las cuatro columnas originales:
+
+```bash
+python scripts/repo_split_tool_usage.py
+```
+
+Opciones:
+
+- `--input CSV`: cambia el archivo de entrada.
+- `--out CSV`: cambia el CSV de salida de los repositorios que usan la
+  herramienta.
+- `--out-without CSV`: escribe también el CSV complementario con los
+  repositorios que no usan la herramienta.
+- `--column NOMBRE`: evalúa otra columna en lugar de `tool_usage_detected`.
+- `--quiet`: oculta el resumen.
+
+```bash
+python scripts/repo_split_tool_usage.py \
+  --out-without repo_list/repos_without_tool.csv
+```
+
+Se aceptan `true`, `1`, `yes`, `sí`/`si` (y sus variantes de mayúsculas) como
+"usa la herramienta"; `false`, `0`, `no` y vacío como "no la usa". Los valores
+no reconocidos se omiten de ambos CSV y se informan al final. La comparación no
+depende de mayúsculas ni de espacios. No consulta la API, así que no necesita
+token.
 
 ## Qué contiene el reporte
 

@@ -30,7 +30,7 @@ issues/
 issues-json/
 filtered_issues/
 analysis
-repos.json
+repo_list
 
 # PyInstaller
 #   Usually these files are written by a python script from a template

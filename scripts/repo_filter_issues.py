@@ -13,14 +13,31 @@ extrae cada issue (descartando pull requests) y guarda un JSON individual
     ├── issue_123.json
     └── issue_124.json
 
-Además, busca señales de `gh-aw` en el título, la descripción y las etiquetas
-de cada issue:
+Además de los JSON completos en `issues/`, guarda una copia de **solo los
+issues que coinciden** con el filtro en la carpeta de su repositorio dentro de
+`filtered_issues/`:
+
+    filtered_issues/
+    ├── agentic_issues.csv
+    └── {dueño}__{repo}/
+        └── issue_123.json   (solo issues de agentic workflows)
+
+Así los issues relacionados con `gh-aw` quedan separados del resto sin salir
+de `filtered_issues/`.
+
+Además, busca señales de `gh-aw` en **el título, la descripción y las etiquetas**
+de cada issue (no en comentarios ni en otros campos):
 
 - Palabras clave como `gh-aw`, `agentic workflow`, `[aw]`, `.lock.yml` o
-  `safe outputs`.
-- Etiquetas como `gh-aw`, `agentic` o `agentic-workflows`.
+  `safe outputs`, que se buscan como subcadena (sin distinguir mayúsculas) en
+  título, descripción y nombres de etiquetas.
+- Etiquetas como `gh-aw`, `agentic` o `agentic-workflows`, que se revisan por
+  separado para indicar `label:{etiqueta}` en `coincidencias`.
 - Opcionalmente, términos de CI/CD como `.github/workflows`, `workflow_dispatch`
   o `pipeline`.
+
+Las palabras clave se pueden reemplazar por un archivo externo con `--keywords`
+(CSV, TXT o JSON), por ejemplo `scripts/keywords.csv`.
 
 El resultado es un CSV combinado en `filtered_issues/agentic_issues.csv` con las
 filas que coinciden y una columna `coincidencias` que indica por qué se incluyó
@@ -34,6 +51,7 @@ Ejemplos:
 
     python scripts/repo_filter_issues.py
     python scripts/repo_filter_issues.py --include-pipeline
+    python scripts/repo_filter_issues.py --keywords scripts/keywords.csv
     python scripts/repo_filter_issues.py --keyword "gh-aw" --keyword "agentic"
     python scripts/repo_filter_issues.py --source raw
     python scripts/repo_filter_issues.py --source json
@@ -58,31 +76,6 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "filtered_issues"
 DEFAULT_OUTPUT = DEFAULT_OUTPUT_DIR / "agentic_issues.csv"
 RAW_DIR_NAME = "raw"
 
-DEFAULT_KEYWORDS = (
-    "gh-aw",
-    "gh aw",
-    "github agentic workflow",
-    "agentic workflow",
-    "agentic-workflow",
-    "[aw]",
-    ".lock.yml",
-    "safe output",
-    "safe-output",
-)
-DEFAULT_LABEL_KEYWORDS = (
-    "gh-aw",
-    "agentic",
-    "agentic-workflow",
-    "agentic-workflows",
-)
-PIPELINE_KEYWORDS = (
-    ".github/workflows",
-    "github actions",
-    "workflow_dispatch",
-    "workflow run",
-    "ci/cd",
-    "pipeline",
-)
 CANONICAL_FIELDS = (
     "nombre_repositorio",
     "dueño_repositorio",
@@ -93,13 +86,11 @@ CANONICAL_FIELDS = (
     "link_issue",
 )
 
-
 def display_path(path: Path) -> str:
     try:
         return str(path.relative_to(PROJECT_ROOT))
     except ValueError:
         return str(path)
-
 
 def input_files(
     path: Path,
@@ -179,6 +170,141 @@ def dedupe_terms(terms: list[str]) -> list[str]:
             seen.add(key)
             result.append(term)
     return result
+
+
+def split_keyword_cell(value: str) -> list[str]:
+    """Separa una celda con una o varias palabras clave."""
+    terms: list[str] = []
+    for part in re.split(r"[,;|]", value or ""):
+        term = part.strip()
+        if term:
+            terms.append(term)
+    return terms
+
+
+def csv_keyword_columns(fieldnames: list[str]) -> tuple[list[str], list[str], str | None]:
+    """Devuelve (columnas de keywords, columnas de etiquetas, columna de tipo)."""
+    keyword_names = {
+        "keyword",
+        "keywords",
+        "palabra_clave",
+        "palabras_clave",
+        "termino",
+        "término",
+        "terminos",
+        "términos",
+        "texto",
+    }
+    label_names = {"label", "labels", "etiqueta", "etiquetas"}
+    type_names = {"tipo", "type", "categoria", "categoría", "category"}
+
+    keywords: list[str] = []
+    labels: list[str] = []
+    type_column: str | None = None
+
+    for field in fieldnames:
+        key = (field or "").strip().casefold()
+        if key in keyword_names:
+            keywords.append(field)
+        elif key in label_names:
+            labels.append(field)
+        elif key in type_names:
+            type_column = field
+
+    if not keywords and not labels:
+        first = fieldnames[0] if fieldnames else None
+        if first:
+            keywords.append(first)
+    return keywords, labels, type_column
+
+
+def load_keywords_file(path: Path) -> tuple[list[str], list[str]]:
+    """Lee palabras clave desde CSV, TXT o JSON.
+
+    Devuelve (keywords generales, keywords de etiquetas). En CSV se reconocen
+    columnas como `keywords`/`keyword` y `labels`/`etiquetas`, o una columna
+    `tipo` con valores `label`/`etiqueta`. Si no hay columna de etiquetas, las
+    palabras clave generales se usan también para revisar etiquetas.
+    """
+    text = path.read_text(encoding="utf-8-sig")
+
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON de keywords inválido en {path}: {exc}") from exc
+
+        keywords: list[str] = []
+        labels: list[str] = []
+
+        def add_json_values(target: list[str], value: Any) -> None:
+            values = value if isinstance(value, list) else [value]
+            for item in values:
+                if item:
+                    target.extend(split_keyword_cell(str(item)))
+
+        if isinstance(data, dict):
+            for key in ("keywords", "keyword", "palabras_clave", "terminos"):
+                add_json_values(keywords, data.get(key))
+            for key in ("labels", "label", "etiquetas", "etiqueta"):
+                add_json_values(labels, data.get(key))
+        elif isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    raw = item.get("keyword") or item.get("keywords") or item.get("termino") or ""
+                    target = labels if str(item.get("tipo") or "").casefold() in {
+                        "label", "labels", "etiqueta", "etiquetas"
+                    } else keywords
+                    target.extend(split_keyword_cell(str(raw)))
+                else:
+                    keywords.extend(split_keyword_cell(str(item)))
+        else:
+            raise ValueError(f"Formato de keywords no reconocido en {path}")
+        return dedupe_terms(keywords), dedupe_terms(labels)
+
+    if path.suffix.lower() not in {".csv", ".tsv", ".txt", ""}:
+        raise ValueError(
+            f"Extensión no soportada en {path}: se esperaba .csv, .txt o .json."
+        )
+
+    lines = [line.strip() for line in text.splitlines()]
+    if path.suffix.lower() in {".txt", ""}:
+        return (
+            dedupe_terms(
+                [
+                    term
+                    for line in lines
+                    if line and not line.startswith("#")
+                    for term in split_keyword_cell(line)
+                ]
+            ),
+            [],
+        )
+
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+
+    reader = csv.DictReader(text.splitlines(), dialect=dialect)
+    fieldnames = reader.fieldnames or []
+    keyword_columns, label_columns, type_column = csv_keyword_columns(fieldnames)
+    keywords = []
+    labels = []
+
+    label_types = {"label", "labels", "etiqueta", "etiquetas"}
+    for row in reader:
+        kind = (row.get(type_column) or "").strip().casefold() if type_column else ""
+        for column in keyword_columns:
+            value = row.get(column) or ""
+            if kind in label_types:
+                labels.extend(split_keyword_cell(value))
+            else:
+                keywords.extend(split_keyword_cell(value))
+        for column in label_columns:
+            labels.extend(split_keyword_cell(row.get(column) or ""))
+
+    return dedupe_terms(keywords), dedupe_terms(labels)
 
 
 def issue_labels(issue: dict[str, Any]) -> str:
@@ -342,6 +468,58 @@ def write_individual_issues(
     return written
 
 
+def filtered_folder_name(owner: str, name: str, fallback: Path) -> str:
+    """Nombre de la carpeta por repositorio dentro de filtered_issues/."""
+    if owner and name:
+        return f"{owner}__{name}"
+    return fallback.name or "issues"
+
+
+def write_filtered_issue(path: Path, issue: dict[str, Any], matches: list[str]) -> bool:
+    """Guarda la copia filtrada de un issue, con sus coincidencias."""
+    number = issue.get("number")
+    if number is None:
+        return False
+
+    payload = dict(issue)
+    payload["coincidencias"] = list(matches)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_file(path, payload)
+    return True
+
+
+def cleanup_filtered_issues(directory: Path, valid_numbers: set[Any]) -> None:
+    """Elimina copias filtradas que ya no corresponden a coincidencias."""
+    if not directory.is_dir():
+        return
+    for path in directory.glob("issue_*.json"):
+        stem = path.stem[len("issue_") :]
+        key: Any = int(stem) if stem.isdigit() else stem
+        if key not in valid_numbers:
+            path.unlink()
+
+
+def issue_from_row(row: dict[str, str]) -> dict[str, Any]:
+    """Reconstruye un issue mínimo desde una fila del CSV histórico."""
+    link = row.get("link_issue") or ""
+    match = re.search(r"/issues/(\d+)/?$", link)
+    number = int(match.group(1)) if match else None
+
+    labels = [
+        {"name": label.strip()}
+        for label in re.split(r"[;|]", row.get("etiquetas") or "")
+        if label.strip()
+    ]
+    return {
+        "number": number,
+        "title": row.get("titulo") or "",
+        "body": row.get("descripcion") or "",
+        "labels": labels,
+        "state": row.get("salida") or "",
+        "html_url": link,
+    }
+
+
 def full_raw_page_set(directory: Path, files: list[Path]) -> bool:
     """Indica si `files` cubre todas las páginas crudas del repositorio."""
     raw_dir = directory / RAW_DIR_NAME
@@ -485,12 +663,37 @@ def command_filter(args: argparse.Namespace) -> int:
         )
         return 2
 
-    keywords = dedupe_terms(list(DEFAULT_KEYWORDS) + split_terms(args.keyword))
+    if args.keywords:
+        try:
+            file_keywords, file_labels = load_keywords_file(Path(args.keywords))
+        except (OSError, ValueError, csv.Error) as exc:
+            print(f"Error al leer {args.keywords}: {exc}", file=sys.stderr)
+            return 2
+        if not file_keywords:
+            print(
+                f"Error: no hay palabras clave en {args.keywords}.",
+                file=sys.stderr,
+            )
+            return 2
+        keywords = list(file_keywords)
+        # Si el archivo no distingue etiquetas, se revisan con los mismos
+        # términos que el resto del texto del issue.
+        label_keywords = list(file_labels) if file_labels else list(file_keywords)
+    else:
+        keywords = list(DEFAULT_KEYWORDS)
+        label_keywords = list(DEFAULT_LABEL_KEYWORDS)
+
+    keywords = dedupe_terms(keywords + split_terms(args.keyword))
     if args.include_pipeline:
         keywords = dedupe_terms(keywords + list(PIPELINE_KEYWORDS))
-    label_keywords = dedupe_terms(list(DEFAULT_LABEL_KEYWORDS) + split_terms(args.label))
+    label_keywords = dedupe_terms(label_keywords + split_terms(args.label))
 
     verbose = not args.quiet
+    if verbose and args.keywords:
+        print(
+            f"Keywords desde {display_path(Path(args.keywords))}: "
+            f"{len(keywords)} términos, {len(label_keywords)} para etiquetas."
+        )
     fields_order: list[str] = []
     matches_rows: list[dict[str, str]] = []
     seen_links: dict[str, int] = {}
@@ -498,6 +701,13 @@ def command_filter(args: argparse.Namespace) -> int:
     scanned = 0
     read_errors = 0
     json_written = 0
+    filtered_written = 0
+    write_filtered = not args.no_filtered_json
+    filtered_root = (
+        Path(args.filtered_json_dir)
+        if args.filtered_json_dir
+        else output_path.parent
+    )
     warned_missing = False
     regenerated: set[Path] = set()
 
@@ -536,9 +746,17 @@ def command_filter(args: argparse.Namespace) -> int:
 
             directory_scanned = 0
             directory_matched = 0
+            group_filtered: dict[Path, set[Any]] = {}
+            if write_filtered and cleanup:
+                owner, name = repository_identity(directory, "", metadata_cache)
+                target_dir = filtered_root / filtered_folder_name(
+                    owner, name, directory
+                )
+                group_filtered.setdefault(target_dir, set())
 
             for issue in issues:
                 row = json_issue_row(issue, directory, metadata_cache)
+                number = issue.get("number")
                 for field in CANONICAL_FIELDS:
                     add_field(fields_order, field)
 
@@ -549,12 +767,38 @@ def command_filter(args: argparse.Namespace) -> int:
                 if matches:
                     directory_matched += 1
                     add_match(row, matches, matches_rows, seen_links)
+                    if write_filtered and number is not None:
+                        owner, name = repository_identity(
+                            directory, row.get("link_issue") or "", metadata_cache
+                        )
+                        target = (
+                            filtered_root
+                            / filtered_folder_name(owner, name, directory)
+                            / f"issue_{number}.json"
+                        )
+                        try:
+                            if write_filtered_issue(target, issue, matches):
+                                filtered_written += 1
+                                group_filtered.setdefault(
+                                    target.parent, set()
+                                ).add(number)
+                        except OSError as exc:
+                            print(
+                                f"  aviso: no se pudo guardar {display_path(target)}: {exc}",
+                                file=sys.stderr,
+                            )
+                            read_errors += 1
+
+            if cleanup:
+                for target_dir, numbers in group_filtered.items():
+                    cleanup_filtered_issues(target_dir, numbers)
 
             if verbose:
                 print(
                     f"{display_path(directory)}: {directory_scanned} issues, "
                     f"{directory_matched} coincidencias, "
-                    f"{written} JSON individuales"
+                    f"{written} JSON individuales, "
+                    f"{sum(len(n) for n in group_filtered.values())} JSON filtrados"
                 )
 
     # JSON individuales ya existentes (o generados en una ejecución anterior).
@@ -576,6 +820,7 @@ def command_filter(args: argparse.Namespace) -> int:
         ):
             directory_scanned = 0
             directory_matched = 0
+            group_filtered: dict[Path, set[Any]] = {}
 
             for file in files:
                 try:
@@ -590,6 +835,7 @@ def command_filter(args: argparse.Namespace) -> int:
 
                 for issue in issues:
                     row = json_issue_row(issue, directory, metadata_cache)
+                    number = issue.get("number")
                     for field in CANONICAL_FIELDS:
                         add_field(fields_order, field)
 
@@ -600,17 +846,40 @@ def command_filter(args: argparse.Namespace) -> int:
                     if matches:
                         directory_matched += 1
                         add_match(row, matches, matches_rows, seen_links)
+                        if write_filtered and number is not None:
+                            owner, name = repository_identity(
+                                directory, row.get("link_issue") or "", metadata_cache
+                            )
+                            target = (
+                                filtered_root
+                                / filtered_folder_name(owner, name, directory)
+                                / f"issue_{number}.json"
+                            )
+                            try:
+                                if write_filtered_issue(target, issue, matches):
+                                    filtered_written += 1
+                                    group_filtered.setdefault(
+                                        target.parent, set()
+                                    ).add(number)
+                            except OSError as exc:
+                                print(
+                                    f"  aviso: no se pudo guardar {display_path(target)}: {exc}",
+                                    file=sys.stderr,
+                                )
+                                read_errors += 1
 
             if verbose:
                 print(
                     f"{display_path(directory)}: {directory_scanned} issues, "
-                    f"{directory_matched} coincidencias"
+                    f"{directory_matched} coincidencias, "
+                    f"{sum(len(n) for n in group_filtered.values())} JSON filtrados"
                 )
 
     if csv_files:
         for file, file_fields, file_rows in iter_csv_rows(csv_files):
             file_scanned = 0
             file_matched = 0
+            group_filtered: dict[Path, set[Any]] = {}
 
             for field in file_fields:
                 add_field(fields_order, field)
@@ -634,11 +903,47 @@ def command_filter(args: argparse.Namespace) -> int:
                 if matches:
                     file_matched += 1
                     add_match(row, matches, matches_rows, seen_links)
+                    if write_filtered:
+                        issue = issue_from_row(row)
+                        if issue.get("number") is not None:
+                            owner = (row.get("dueño_repositorio") or "").strip()
+                            name = (row.get("nombre_repositorio") or "").strip()
+                            if not owner or not name:
+                                link_match = re.search(
+                                    r"github\.com/([^/]+)/([^/]+)/",
+                                    row.get("link_issue") or "",
+                                )
+                                if link_match:
+                                    owner, name = (
+                                        link_match.group(1),
+                                        link_match.group(2),
+                                    )
+                            folder = filtered_folder_name(owner, name, file.parent)
+                            if folder == file.parent.name:
+                                folder = file.stem or "issues"
+                            target = (
+                                filtered_root
+                                / folder
+                                / f"issue_{issue['number']}.json"
+                            )
+                            try:
+                                if write_filtered_issue(target, issue, matches):
+                                    filtered_written += 1
+                                    group_filtered.setdefault(
+                                        target.parent, set()
+                                    ).add(issue["number"])
+                            except OSError as exc:
+                                print(
+                                    f"  aviso: no se pudo guardar {display_path(target)}: {exc}",
+                                    file=sys.stderr,
+                                )
+                                read_errors += 1
 
             if verbose:
                 print(
                     f"{display_path(file)}: {file_scanned} issues, "
-                    f"{file_matched} coincidencias"
+                    f"{file_matched} coincidencias, "
+                    f"{sum(len(n) for n in group_filtered.values())} JSON filtrados"
                 )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -657,6 +962,7 @@ def command_filter(args: argparse.Namespace) -> int:
         print()
         print(f"Páginas crudas leídas: {len(raw_files)}")
         print(f"JSON individuales escritos: {json_written}")
+        print(f"JSON filtrados escritos: {filtered_written}")
         print(f"Archivos JSON leídos: {len(json_files)}")
         print(f"Archivos CSV leídos: {len(csv_files)}")
         print(f"Issues revisados: {scanned}")
@@ -694,12 +1000,34 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--filtered-json-dir",
+        metavar="DIR",
+        help=(
+            "Directorio base para las copias de issues filtrados "
+            "(por defecto: el directorio de --out)"
+        ),
+    )
+    parser.add_argument(
+        "--no-filtered-json",
+        action="store_true",
+        help="No guardar copias de los issues filtrados, solo el CSV",
+    )
+    parser.add_argument(
         "--source",
         choices=("auto", "raw", "json", "csv"),
         default="auto",
         help=(
             "Fuente de datos: auto (raw + JSON + CSV, en ese orden), raw "
             "(solo page_*.json), json (solo issue_*.json) o csv (solo CSV)"
+        ),
+    )
+    parser.add_argument(
+        "--keywords",
+        metavar="ARCHIVO",
+        help=(
+            "Archivo .csv, .txt o .json con la lista de palabras clave. "
+            "Reemplaza los términos por defecto; se puede ampliar con "
+            "--keyword, --label y --include-pipeline."
         ),
     )
     parser.add_argument(

@@ -36,6 +36,9 @@ Ejemplos:
     # Los primeros 10 de repos.json
     python scripts/repo_fetch_issues.py --repos-file repos.json --limit 10
 
+    # Repositorios desde cualquier CSV (detecta repo_full_name, owner+repo, ...)
+    python scripts/repo_fetch_issues.py --csv repo_list/repos_with_tool.csv
+
     # 10 al azar, de forma reproducible
     python scripts/repo_fetch_issues.py --repos-file repos.json \\
         --sample 10 --seed 42
@@ -52,6 +55,7 @@ Ejemplos:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import random
@@ -82,7 +86,7 @@ RAW_DIR_NAME = "raw"
 def normalize_repository(value: str) -> str:
     """Acepta owner/repo, una URL de GitHub o una ruta terminada en .git."""
     repo = value.strip()
-    if repo.startswith(("https://github.com/", "http://github.com/")):
+    if "github.com/" in repo:
         repo = repo.split("github.com/", 1)[1]
     if repo.endswith(".git"):
         repo = repo[:-4]
@@ -113,6 +117,112 @@ def load_repositories(path: Path) -> list[str]:
         return sorted(normalize_repository(str(item)) for item in data)
 
     raise ValueError(f"Formato de repositorios no reconocido: {path}")
+
+
+def load_repositories_from_csv(path: Path, column: str | None = None) -> list[str]:
+    """Lee repositorios desde cualquier CSV con nombres o URL de repositorios.
+
+    Reconoce una columna con el nombre completo (`repo_full_name`, `full_name`,
+    `repo`, `repository`, ...), dos columnas separadas (`repo_owner` +
+    `repo_name`, `owner` + `repo`, ...), o una única columna con valores
+    `owner/repo` aunque el encabezado tenga otro nombre. Con `column` se fuerza
+    la columna a usar.
+    """
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        sample = handle.read(4096)
+        handle.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+
+        reader = csv.reader(handle, dialect)
+        try:
+            header = [cell.strip().casefold() for cell in next(reader)]
+        except StopIteration:
+            return []
+
+        sample_rows: list[list[str]] = []
+        for _ in range(20):
+            try:
+                sample_rows.append(next(reader))
+            except StopIteration:
+                break
+
+        specific_full_names = {
+            "repo_full_name",
+            "full_name",
+            "fullname",
+            "repo_fullname",
+            "repository_full_name",
+            "name_with_owner",
+        }
+        owners = {"repo_owner", "owner", "owner_name", "org", "organization"}
+        names = {"repo_name", "repository_name", "name", "repo", "repository"}
+
+        def index_of(candidates: set[str]) -> int | None:
+            for index, value in enumerate(header):
+                if value in candidates:
+                    return index
+            return None
+
+        full_index = index_of(specific_full_names)
+        owner_index = index_of(owners)
+        name_index = index_of(names)
+        header_is_data = False
+
+        if column:
+            wanted = column.strip().casefold()
+            if wanted not in header:
+                raise ValueError(
+                    f"No existe la columna {column!r} en {path}. "
+                    f"Columnas: {', '.join(header)}"
+                )
+            full_index = header.index(wanted)
+            owner_index = None
+            name_index = None
+        elif full_index is None and not (owner_index is not None and name_index is not None):
+            # CSV sin encabezado reconocible: buscar una columna con valores
+            # que parezcan repositorios. Si el encabezado también lo parece,
+            # es una fila de datos (CSV sin encabezado).
+            for index in range(len(header)):
+                values = [row[index] for row in sample_rows if index < len(row)]
+                if any(
+                    "/" in value or "github.com/" in value
+                    for value in values
+                    if value.strip()
+                ):
+                    full_index = index
+                    header_is_data = "/" in header[index] or "github.com/" in header[index]
+                    break
+
+        if full_index is None and not (owner_index is not None and name_index is not None):
+            raise ValueError(
+                f"No se encontró una columna de repositorios en {path}. "
+                f"Columnas: {', '.join(header)}. Usá --csv-column para indicarla."
+            )
+
+        repositories: list[str] = []
+
+        def add_repo(row: list[str]) -> None:
+            if full_index is not None:
+                value = row[full_index] if full_index < len(row) else ""
+            else:
+                owner = row[owner_index] if owner_index < len(row) else ""
+                name = row[name_index] if name_index < len(row) else ""
+                value = f"{owner}/{name}" if owner.strip() and name.strip() else ""
+            repo = normalize_repository(value)
+            if repo:
+                repositories.append(repo)
+
+        if header_is_data:
+            add_repo(header)
+        for row in sample_rows:
+            add_repo(row)
+        for row in reader:
+            add_repo(row)
+
+    return sorted(set(repositories))
 
 
 def select_repositories(
@@ -152,12 +262,16 @@ def select_repositories(
 
 
 def resolve_repositories(args: argparse.Namespace) -> list[str]:
-    """Combina --repo y --repos-file; si no hay ninguno, usa repos.json."""
+    """Combina --repo, --repos-file y --csv; si no hay ninguno, usa repos.json."""
     repos: list[str] = [normalize_repository(repo) for repo in (args.repo or [])]
 
     if args.repos_file:
         repos.extend(load_repositories(Path(args.repos_file)))
-    elif not repos:
+    if args.csv:
+        repos.extend(
+            load_repositories_from_csv(Path(args.csv), column=args.csv_column)
+        )
+    if not repos and not args.repos_file and not args.csv:
         repos.extend(load_repositories(Path("repos.json")))
 
     # Deduplica sin perder el orden de entrada.
@@ -374,11 +488,13 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
 
     try:
         repositories = resolve_repositories(args)
-    except FileNotFoundError:
-        source = args.repos_file or "repos.json"
+    except FileNotFoundError as exc:
+        source = exc.filename or ", ".join(
+            value for value in (args.repos_file, args.csv) if value
+        ) or "repos.json"
         print(f"Error: no existe el archivo {source}", file=sys.stderr)
         return 2
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, csv.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
@@ -503,8 +619,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--repos-file",
         help=(
             "JSON generado por repo_search_agentic.py o texto con owner/repo "
-            "por línea. Si se omite y no se usa --repo, se lee repos.json."
+            "por línea. Si se omiten --repos-file, --csv y --repo, se lee repos.json."
         ),
+    )
+    parser.add_argument(
+        "--csv",
+        metavar="ARCHIVO.csv",
+        help=(
+            "Leer los repositorios desde un CSV (por ejemplo, "
+            "repo_list/repos_with_tool.csv). Reconoce repo_full_name, "
+            "owner+repo, URL o cualquier columna indicada con --csv-column."
+        ),
+    )
+    parser.add_argument(
+        "--csv-column",
+        metavar="COLUMNA",
+        help="Columna del CSV a usar como repositorio (por defecto: detección automática)",
     )
     parser.add_argument(
         "--repo",
@@ -513,7 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="OWNER/REPO",
         help=(
             "Consultar este repositorio (repetible). Si se indica, no se carga "
-            "repos.json salvo que también pases --repos-file."
+            "repos.json salvo que también pases --repos-file o --csv."
         ),
     )
     parser.add_argument(
