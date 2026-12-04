@@ -2,19 +2,24 @@
 """
 repo_fetch_issues.py — Descarga los issues en bruto, página por página.
 
-Para cada repositorio se crea una carpeta dentro de `issues/` con el nombre
-`{dueño}__{repo}`. El script guarda únicamente la respuesta cruda de cada página
-de la API:
+Para cada repositorio se crea una carpeta dentro de `issues/` con la jerarquía
+`{dueño}/{repo}`. El script guarda la respuesta cruda de cada página de la API y
+un CSV índice con todos los issues descargados:
 
     issues/
-    └── {dueño}__{repo}/
-        └── raw/
-            ├── page_0001.json
-            └── page_0002.json
+    ├── issues.csv
+    └── {dueño}/
+        └── {repo}/
+            └── raw/
+                ├── page_0001.json
+                └── page_0002.json
 
-Los archivos conservan issues y pull requests tal como los devuelve GitHub. El
-parseo de cada página, la creación de los `issue_{número}.json` individuales y
-el filtrado quedan a cargo de `repo_filter_issues.py`.
+Los archivos crudos conservan issues y pull requests tal como los devuelve
+GitHub. El CSV índice tiene las columnas `repo_owner`, `repo_name`, `id_issue` y
+`link_issue`; se regenera a partir de todas las páginas crudas disponibles y no
+incluye pull requests. El parseo de cada página, la creación de los
+`issue_{número}.json` individuales en `issues/{dueño}/{repo}/issues/` y el
+filtrado quedan a cargo de `repo_filter_issues.py`.
 
 Las páginas se descargan siguiendo los headers `Link` de GitHub. En repositorios
 con muchísimos issues GitHub usa paginación por cursor (`after`/`before`) y
@@ -27,7 +32,7 @@ las nuevas.
 
 Ejemplos:
 
-    # Un repositorio -> issues/{dueño}__{repo}/raw/
+    # Un repositorio -> issues/{dueño}/{repo}/raw/
     python scripts/repo_fetch_issues.py --repo PowerShell/vscode-powershell
 
     # Todos los repositorios de repos.json
@@ -46,6 +51,10 @@ Ejemplos:
     # Cambiar la carpeta base de salida
     python scripts/repo_fetch_issues.py \\
         --repo PowerShell/vscode-powershell --issues-dir /tmp/issues
+
+    # Cambiar la ruta del CSV índice de issues
+    python scripts/repo_fetch_issues.py \\
+        --repo PowerShell/vscode-powershell --issues-csv /tmp/issues.csv
 
     # Ver la selección y las rutas de salida sin llamar a la API
     python scripts/repo_fetch_issues.py --repos-file repos.json --org PowerShell \\
@@ -76,6 +85,8 @@ from repo_search_agentic import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ISSUES_DIR = PROJECT_ROOT / "issues"
 RAW_DIR_NAME = "raw"
+DEFAULT_ISSUES_CSV_NAME = "issues.csv"
+ISSUES_CSV_FIELDS = ("repo_owner", "repo_name", "id_issue", "link_issue")
 
 
 # --------------------------------------------------------------------------- #
@@ -332,7 +343,7 @@ def split_repository(repo: str) -> tuple[str, str]:
 
 def repository_directory(issues_dir: Path, repo: str) -> Path:
     owner, name = split_repository(repo)
-    return issues_dir / f"{owner}__{name}"
+    return issues_dir / owner / name
 
 
 def display_output_path(path: Path) -> str:
@@ -349,6 +360,93 @@ def write_json_file(path: Path, data: Any) -> None:
         json.dump(data, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
     os.replace(temp_path, path)
+
+
+def issue_repository_parts(
+    item: dict[str, Any],
+    page_file: Path,
+) -> tuple[str, str]:
+    """Obtiene dueño y repositorio de un issue crudo."""
+    link = str(item.get("html_url") or "")
+    match = re.search(r"github\.com/([^/]+)/([^/]+)/", link)
+    if match:
+        return match.group(1), match.group(2)
+
+    repository_url = str(item.get("repository_url") or "")
+    match = re.search(r"/repos/([^/]+)/([^/]+)$", repository_url)
+    if match:
+        return match.group(1), match.group(2)
+
+    # Respaldo: deducirlo de la carpeta {dueño}/{repo}/raw/.
+    repo_dir = page_file.parent.parent
+    if "__" in repo_dir.name:
+        owner, _, name = repo_dir.name.partition("__")
+        if owner and name:
+            return owner, name
+    if repo_dir.parent != repo_dir:
+        return repo_dir.parent.name, repo_dir.name
+    return "", ""
+
+
+def collect_issue_rows(issues_dir: Path) -> list[dict[str, str]]:
+    """Recorre las páginas crudas y devuelve una fila por issue (sin PRs)."""
+    entries: dict[str, tuple[tuple[Any, ...], dict[str, str]]] = {}
+
+    for page_file in sorted(issues_dir.rglob(f"{RAW_DIR_NAME}/page_*.json")):
+        try:
+            data = json.loads(page_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(
+                f"  aviso: no se pudo leer {display_output_path(page_file)}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if not isinstance(data, list):
+            continue
+
+        for item in data:
+            if not isinstance(item, dict) or "pull_request" in item:
+                continue
+
+            number = item.get("number")
+            if number is None:
+                continue
+            owner, name = issue_repository_parts(item, page_file)
+            if not owner or not name:
+                continue
+
+            link = str(item.get("html_url") or "")
+            try:
+                numeric_number = int(number)
+            except (TypeError, ValueError):
+                numeric_number = 0
+
+            key = link or f"{owner}/{name}#{number}"
+            entries[key] = (
+                (owner.casefold(), name.casefold(), numeric_number),
+                {
+                    "repo_owner": owner,
+                    "repo_name": name,
+                    "id_issue": str(number),
+                    "link_issue": link,
+                },
+            )
+
+    return [row for _, row in sorted(entries.values(), key=lambda entry: entry[0])]
+
+
+def write_issues_csv(issues_dir: Path, output_path: Path) -> int:
+    """Genera el CSV índice de issues de forma atómica y devuelve cuántos escribió."""
+    rows = collect_issue_rows(issues_dir)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    temp_path = output_path.with_name(output_path.name + ".tmp")
+    with temp_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=ISSUES_CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temp_path, output_path)
+    return len(rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -548,10 +646,17 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    issues_csv_path = (
+        Path(args.issues_csv)
+        if args.issues_csv
+        else issues_dir / DEFAULT_ISSUES_CSV_NAME
+    )
+
     if args.dry_run:
         for repo in selected:
             repo_dir = repository_dirs[repo]
             print(f"{repo} -> {display_output_path(repo_dir / RAW_DIR_NAME)}/")
+        print(f"CSV de issues -> {display_output_path(issues_csv_path)}")
         return 0
 
     api = build_api(args)
@@ -567,37 +672,52 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
     total_prs = 0
     processed = 0
     errors: list[tuple[str, str]] = []
+    csv_issues = 0
 
-    for position, repo in enumerate(selected, 1):
-        if verbose:
-            print(f"[{position}/{len(selected)}] {repo}")
+    try:
+        for position, repo in enumerate(selected, 1):
+            if verbose:
+                print(f"[{position}/{len(selected)}] {repo}")
 
+            try:
+                pages, raw_items, pull_requests, _ = fetch_repository(
+                    api,
+                    repo,
+                    issues_dir,
+                    max_pages=args.max_pages,
+                    verbose=verbose,
+                )
+            except AuthenticationError:
+                raise
+            except Exception as exc:  # seguimos con el resto de repositorios
+                print(f"  error: {exc}", file=sys.stderr)
+                errors.append((repo, str(exc)))
+                continue
+
+            total_pages += pages
+            total_items += raw_items
+            total_prs += pull_requests
+            processed += 1
+    finally:
         try:
-            pages, raw_items, pull_requests, _ = fetch_repository(
-                api,
-                repo,
-                issues_dir,
-                max_pages=args.max_pages,
-                verbose=verbose,
+            csv_issues = write_issues_csv(issues_dir, issues_csv_path)
+        except OSError as exc:
+            print(
+                f"  aviso: no se pudo escribir "
+                f"{display_output_path(issues_csv_path)}: {exc}",
+                file=sys.stderr,
             )
-        except AuthenticationError:
-            raise
-        except Exception as exc:  # seguimos con el resto de repositorios
-            print(f"  error: {exc}", file=sys.stderr)
-            errors.append((repo, str(exc)))
-            continue
-
-        total_pages += pages
-        total_items += raw_items
-        total_prs += pull_requests
-        processed += 1
 
     if verbose:
         print()
         print(f"Repositorios procesados: {processed}")
         print(f"Páginas crudas: {total_pages}")
         print(f"Elementos descargados: {total_items} ({total_prs} PRs)")
-        print(f"Salida: {display_output_path(issues_dir)}/{{dueño}}__{{repo}}/raw/")
+        print(f"Salida: {display_output_path(issues_dir)}/{{dueño}}/{{repo}}/raw/")
+        print(
+            f"CSV de issues: {display_output_path(issues_csv_path)} "
+            f"({csv_issues} issues)"
+        )
 
     if errors:
         print(f"Repositorios con error: {len(errors)}", file=sys.stderr)
@@ -611,8 +731,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Descarga los issues de uno o varios repositorios en bruto, por "
-            "páginas, y los guarda en issues/{dueño}__{repo}/raw/. El parseo y "
-            "el filtrado los hace repo_filter_issues.py."
+            "páginas, los guarda en issues/{dueño}/{repo}/raw/ y genera un "
+            "CSV índice en issues/issues.csv. El parseo y el filtrado los hace "
+            "repo_filter_issues.py."
         )
     )
     parser.add_argument(
@@ -687,6 +808,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(ISSUES_DIR),
         metavar="DIR",
         help="Carpeta base de salida (por defecto: issues/)",
+    )
+    parser.add_argument(
+        "--issues-csv",
+        metavar="ARCHIVO.csv",
+        help=(
+            "CSV índice de issues con repo_owner, repo_name, id_issue y "
+            "link_issue (por defecto: <issues-dir>/issues.csv)"
+        ),
     )
     parser.add_argument(
         "--dry-run",

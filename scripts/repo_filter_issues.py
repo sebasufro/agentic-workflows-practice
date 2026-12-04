@@ -4,14 +4,15 @@ repo_filter_issues.py — Separa los issues y filtra los de GitHub Agentic Workf
 
 Lee las páginas crudas `raw/page_*.json` que genera `repo_fetch_issues.py`,
 extrae cada issue (descartando pull requests) y guarda un JSON individual
-`issue_{número}.json` en la carpeta de su repositorio:
+`issue_{número}.json` en la subcarpeta `issues/` de su repositorio:
 
-    issues/{dueño}__{repo}/
+    issues/{dueño}/{repo}/
     ├── raw/
     │   ├── page_0001.json
     │   └── page_0002.json
-    ├── issue_123.json
-    └── issue_124.json
+    └── issues/
+        ├── issue_123.json
+        └── issue_124.json
 
 Además de los JSON completos en `issues/`, guarda una copia de **solo los
 issues que coinciden** con el filtro en la carpeta de su repositorio dentro de
@@ -19,8 +20,9 @@ issues que coinciden** con el filtro en la carpeta de su repositorio dentro de
 
     filtered_issues/
     ├── agentic_issues.csv
-    └── {dueño}__{repo}/
-        └── issue_123.json   (solo issues de agentic workflows)
+    └── {dueño}/{repo}/
+        └── issues/
+            └── issue_123.json   (solo issues de agentic workflows)
 
 Así los issues relacionados con `gh-aw` quedan separados del resto sin salir
 de `filtered_issues/`.
@@ -45,7 +47,9 @@ cada issue. Todo se hace con datos locales: no se consulta la API.
 
 También puede leer los `issue_*.json` ya existentes (`--source json`) o los CSV
 históricos (`--source csv`). En modo `auto` usa primero las páginas crudas,
-después los JSON y por último los CSV, conservando una sola fila por issue.
+después los JSON y por último los CSV, conservando una sola fila por issue. El
+CSV índice `issues/issues.csv` que genera `repo_fetch_issues.py` se ignora
+automáticamente, porque no contiene descripción ni etiquetas.
 
 Ejemplos:
 
@@ -75,6 +79,33 @@ DEFAULT_INPUT_DIR = PROJECT_ROOT / "issues"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "filtered_issues"
 DEFAULT_OUTPUT = DEFAULT_OUTPUT_DIR / "agentic_issues.csv"
 RAW_DIR_NAME = "raw"
+ISSUES_DIR_NAME = "issues"
+
+DEFAULT_KEYWORDS = (
+    "gh-aw",
+    "gh aw",
+    "github agentic workflow",
+    "agentic workflow",
+    "agentic-workflow",
+    "[aw]",
+    ".lock.yml",
+    "safe output",
+    "safe-output",
+)
+DEFAULT_LABEL_KEYWORDS = (
+    "gh-aw",
+    "agentic",
+    "agentic-workflow",
+    "agentic-workflows",
+)
+PIPELINE_KEYWORDS = (
+    ".github/workflows",
+    "github actions",
+    "workflow_dispatch",
+    "workflow run",
+    "ci/cd",
+    "pipeline",
+)
 
 CANONICAL_FIELDS = (
     "nombre_repositorio",
@@ -86,11 +117,24 @@ CANONICAL_FIELDS = (
     "link_issue",
 )
 
+ISSUE_INDEX_FIELDS = ("repo_owner", "repo_name", "id_issue", "link_issue")
+
+
 def display_path(path: Path) -> str:
     try:
         return str(path.relative_to(PROJECT_ROOT))
     except ValueError:
         return str(path)
+
+
+def is_issue_index_csv(path: Path) -> bool:
+    """Detecta el CSV índice que genera repo_fetch_issues.py."""
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            header = next(csv.reader(handle), [])
+    except (OSError, csv.Error):
+        return False
+    return tuple(field.strip() for field in header) == ISSUE_INDEX_FIELDS
 
 def input_files(
     path: Path,
@@ -146,6 +190,7 @@ def input_files(
             file
             for file in sorted(path.rglob("*.csv"))
             if file.resolve() != output_resolved
+            and not is_issue_index_csv(file)
         ]
 
     return raw_files, json_files, csv_files
@@ -321,6 +366,13 @@ def match_issue(
     keywords: list[str],
     label_keywords: list[str],
 ) -> list[str]:
+    """Filtro principal: decide si un issue coincide con las keywords.
+
+    Busca cada keyword en título, descripción y etiquetas, sin distinguir
+    mayúsculas/minúsculas. Además revisa las etiquetas por separado para
+    agregar `label:{etiqueta}` a las coincidencias. Devuelve la lista de
+    coincidencias; si está vacía, el issue no se incluye.
+    """
     title = row.get("titulo") or ""
     description = row.get("descripcion") or ""
     labels_text = row.get("etiquetas") or ""
@@ -408,6 +460,10 @@ def repository_directory(path: Path) -> Path:
     for directory in path.parents:
         if (directory / "metadata.json").is_file():
             return directory
+        # Nueva jerarquía: {dueño}/{repo}/raw/ o {dueño}/{repo}/issues/.
+        if directory.name in {RAW_DIR_NAME, ISSUES_DIR_NAME}:
+            return directory.parent
+        # Estructura plana anterior: {dueño}__{repo}/.
         if "__" in directory.name:
             return directory
     return path.parent
@@ -429,7 +485,10 @@ def write_individual_issues(
     cleanup: bool,
     verbose: bool,
 ) -> int:
-    """Escribe issue_{número}.json y elimina los obsoletos si cleanup es True."""
+    """Escribe issue_{número}.json en repo_dir/issues/ y limpia los obsoletos."""
+    target_dir = repo_dir / ISSUES_DIR_NAME
+    target_dir.mkdir(parents=True, exist_ok=True)
+
     staging_dir = repo_dir / ".issues.tmp"
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
@@ -451,10 +510,10 @@ def write_individual_issues(
         # Primero se escriben los nuevos y recién después se borran los
         # obsoletos, para no perder datos si algo falla a mitad de camino.
         for path in staging_dir.iterdir():
-            os.replace(path, repo_dir / path.name)
+            os.replace(path, target_dir / path.name)
 
         if cleanup:
-            for path in repo_dir.glob("issue_*.json"):
+            for path in target_dir.glob("issue_*.json"):
                 stem = path.stem[len("issue_") :]
                 key: Any = int(stem) if stem.isdigit() else stem
                 if key not in new_numbers:
@@ -468,11 +527,16 @@ def write_individual_issues(
     return written
 
 
-def filtered_folder_name(owner: str, name: str, fallback: Path) -> str:
-    """Nombre de la carpeta por repositorio dentro de filtered_issues/."""
+def filtered_issue_directory(
+    filtered_root: Path,
+    owner: str,
+    name: str,
+    fallback_name: str,
+) -> Path:
+    """Carpeta {dueño}/{repo}/issues dentro de filtered_issues/."""
     if owner and name:
-        return f"{owner}__{name}"
-    return fallback.name or "issues"
+        return filtered_root / owner / name / ISSUES_DIR_NAME
+    return filtered_root / (fallback_name or "repo") / ISSUES_DIR_NAME
 
 
 def write_filtered_issue(path: Path, issue: dict[str, Any], matches: list[str]) -> bool:
@@ -566,6 +630,11 @@ def repository_identity(
         owner, name = directory.name.split("__", 1)
         if owner and name:
             return owner, name
+
+    # Nueva jerarquía: la carpeta del repositorio es {dueño}/{repo}.
+    parent = directory.parent
+    if parent != directory and parent.name:
+        return parent.name, directory.name
 
     return "", ""
 
@@ -749,8 +818,8 @@ def command_filter(args: argparse.Namespace) -> int:
             group_filtered: dict[Path, set[Any]] = {}
             if write_filtered and cleanup:
                 owner, name = repository_identity(directory, "", metadata_cache)
-                target_dir = filtered_root / filtered_folder_name(
-                    owner, name, directory
+                target_dir = filtered_issue_directory(
+                    filtered_root, owner, name, directory.name
                 )
                 group_filtered.setdefault(target_dir, set())
 
@@ -772,8 +841,9 @@ def command_filter(args: argparse.Namespace) -> int:
                             directory, row.get("link_issue") or "", metadata_cache
                         )
                         target = (
-                            filtered_root
-                            / filtered_folder_name(owner, name, directory)
+                            filtered_issue_directory(
+                                filtered_root, owner, name, directory.name
+                            )
                             / f"issue_{number}.json"
                         )
                         try:
@@ -851,8 +921,9 @@ def command_filter(args: argparse.Namespace) -> int:
                                 directory, row.get("link_issue") or "", metadata_cache
                             )
                             target = (
-                                filtered_root
-                                / filtered_folder_name(owner, name, directory)
+                                filtered_issue_directory(
+                                    filtered_root, owner, name, directory.name
+                                )
                                 / f"issue_{number}.json"
                             )
                             try:
@@ -918,12 +989,11 @@ def command_filter(args: argparse.Namespace) -> int:
                                         link_match.group(1),
                                         link_match.group(2),
                                     )
-                            folder = filtered_folder_name(owner, name, file.parent)
-                            if folder == file.parent.name:
-                                folder = file.stem or "issues"
+                            fallback_name = file.stem or file.parent.name
                             target = (
-                                filtered_root
-                                / folder
+                                filtered_issue_directory(
+                                    filtered_root, owner, name, fallback_name
+                                )
                                 / f"issue_{issue['number']}.json"
                             )
                             try:

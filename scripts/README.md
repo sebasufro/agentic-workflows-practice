@@ -9,11 +9,12 @@ Seis scripts separados:
   repositorios, empareja sus archivos `.md` con los `.lock.yml` y genera
   reportes Markdown con las últimas ejecuciones de GitHub Actions.
 - [`repo_fetch_issues.py`](repo_fetch_issues.py): descarga todos los issues de
-  los repositorios en bruto, página por página, y guarda únicamente la respuesta
-  cruda en `issues/{dueño}__{repo}/raw/`. No genera CSV ni JSON individuales.
+  los repositorios en bruto, página por página, guarda la respuesta cruda en
+  `issues/{dueño}/{repo}/raw/` y genera un CSV índice en `issues/issues.csv`.
+  No genera los JSON individuales; eso lo hace `repo_filter_issues.py`.
 - [`repo_filter_issues.py`](repo_filter_issues.py): lee las páginas crudas,
-  separa cada issue en `issue_{número}.json` dentro de su repositorio y guarda
-  también en `filtered_issues/{dueño}__{repo}/` una copia de solo los issues
+  separa cada issue en `issues/{dueño}/{repo}/issues/issue_{número}.json` y guarda
+  también en `filtered_issues/{dueño}/{repo}/issues/` una copia de solo los issues
   relacionados con `gh-aw`, además del CSV combinado. Filtra por título,
   descripción y etiquetas, con keywords propias mediante `--keywords`, sin
   consultar la API.
@@ -266,7 +267,7 @@ python scripts/repo_fetch_issues.py \
   --repos-file repos.json
 
 # Un repositorio específico (no requiere repos.json)
-# -> issues/PowerShell__vscode-powershell/
+# -> issues/PowerShell/vscode-powershell/
 python scripts/repo_fetch_issues.py \
   --repo PowerShell/vscode-powershell
 
@@ -315,26 +316,31 @@ detección automática no encuentra el nombre del repositorio, se puede forzar l
 columna con `--csv-column NOMBRE`. `--csv` es acumulativo con `--repo` y
 `--repos-file`, y respeta todos los filtros y `--dry-run`.
 
-Cada repositorio se guarda en su propia carpeta dentro de `issues/`, con el
-nombre `{dueño}__{repo}`:
+Cada repositorio se guarda en su propia carpeta dentro de `issues/`, con la
+jerarquía `{dueño}/{repo}`:
 
 ```text
 issues/
-└── PowerShell__vscode-powershell/
-    └── raw/
-        ├── page_0001.json
-        └── page_0002.json
+├── issues.csv
+└── PowerShell/
+    └── vscode-powershell/
+        └── raw/
+            ├── page_0001.json
+            └── page_0002.json
 ```
 
-`repo_fetch_issues.py` solo escribe `raw/`:
+`repo_fetch_issues.py` escribe las páginas crudas y un CSV índice combinado:
 
 | Archivo | Contenido |
 |---|---|
 | `raw/page_NNNN.json` | Respuesta cruda de cada página de la API, tal como la devuelve GitHub |
+| `issues.csv` | Índice de todos los issues: `repo_owner`, `repo_name`, `id_issue`, `link_issue` |
 
 Los archivos crudos conservan también los pull requests, porque son la respuesta
-original de GitHub. El parseo, la creación de los `issue_{número}.json` y el
-descarte de pull requests los hace `repo_filter_issues.py`.
+original de GitHub. El CSV índice, en cambio, incluye solo issues y se regenera a
+partir de todas las páginas crudas disponibles en la carpeta de entrada. El
+parseo, la creación de los `issue_{número}.json` y el descarte de pull requests
+los hace `repo_filter_issues.py`.
 
 El script consulta `GET /repos/{owner}/{repo}/issues?state=all` y recorre todas
 las páginas siguiendo los headers `Link`.
@@ -345,8 +351,10 @@ el progreso y el resto continúa. `--max-pages N` permite limitar las páginas d
 
 La carpeta `raw/` de cada repositorio se actualiza de forma segura: las páginas
 nuevas se descargan en una carpeta temporal y solo reemplazan a las anteriores
-si la descarga termina bien. Los JSON individuales de `repo_filter_issues.py` se
-regeneran después a partir de esas páginas.
+si la descarga termina bien. El CSV índice se regenera al final a partir de las
+páginas crudas actualizadas; `--issues-csv ARCHIVO.csv` permite cambiar su ruta
+(por defecto `issues/issues.csv`). Los JSON individuales de
+`repo_filter_issues.py` se regeneran después a partir de esas páginas.
 
 La paginación sigue los headers `Link` de GitHub. En repositorios con muchísimos
 issues, GitHub usa paginación por cursor (`after`/`before`) y rechaza `page` a
@@ -382,28 +390,31 @@ python scripts/repo_filter_issues.py \
 
 # Leer una página cruda o un issue concreto y escribir en otra ruta
 python scripts/repo_filter_issues.py \
-  --input issues/0GiS0__0gis0/raw/page_0001.json \
+  --input issues/0GiS0/0gis0/raw/page_0001.json \
   --source raw --out /tmp/0gis0_agentic.csv
 ```
 
 `repo_filter_issues.py` completa el trabajo de `repo_fetch_issues.py`: lee las
 páginas de `raw/`, descarta pull requests, deduplica por número de issue y escribe
-un `issue_{número}.json` por issue en la carpeta del repositorio. Además guarda
-en `filtered_issues/` una copia de solo los issues que coinciden con el filtro,
-agrupados por repositorio:
+un `issue_{número}.json` por issue en la subcarpeta `issues/` del repositorio.
+Además guarda en `filtered_issues/` una copia de solo los issues que coinciden
+con el filtro, agrupados por repositorio:
 
 ```text
-issues/PowerShell__vscode-powershell/     (todos los issues)
+issues/PowerShell/vscode-powershell/     (todos los issues)
 ├── raw/
 │   ├── page_0001.json
 │   └── page_0002.json
-├── issue_123.json
-└── issue_124.json
+└── issues/
+    ├── issue_123.json
+    └── issue_124.json
 
 filtered_issues/                         (solo agentic workflows)
 ├── agentic_issues.csv
-└── PowerShell__vscode-powershell/
-    └── issue_123.json
+└── PowerShell/
+    └── vscode-powershell/
+        └── issues/
+            └── issue_123.json
 ```
 
 Si se procesan todas las páginas de un repositorio sin errores, se eliminan los
@@ -414,8 +425,9 @@ quitan las que ya no coinciden.
 
 La salida por defecto es `filtered_issues/agentic_issues.csv`, en su propia
 carpeta, para no mezclarla con los datos originales de `issues/`. Las copias
-filtradas van a `filtered_issues/{dueño}__{repo}/issue_{número}.json`, al lado
-del CSV. `--out` cambia la ruta del CSV y también la carpeta base de las copias;
+filtradas van a `filtered_issues/{dueño}/{repo}/issues/issue_{número}.json`, al
+lado del CSV. `--out` cambia la ruta del CSV y también la carpeta base de las
+copias;
 `--filtered-json-dir DIR` permite indicar otra base. Con `--no-filtered-json` se
 omiten las copias y solo se escribe el CSV.
 
@@ -428,7 +440,8 @@ después los `issue_*.json` de repositorios sin `raw/` y por último los CSV
 históricos. Como los datos locales ya traen el cuerpo y las etiquetas completas,
 el filtrado es más preciso y no consulta la API. Si un issue aparece en más de un
 archivo, se conserva una sola fila por `link_issue`, priorizando la que tenga más
-datos.
+datos. El CSV índice `issues/issues.csv` que genera `repo_fetch_issues.py` se
+omite automáticamente, porque solo contiene dueño, repositorio, número y link.
 
 `--source raw` lee solo `raw/page_*.json`; `--source json` lee solo los JSON
 individuales; `--source csv` lee solo los CSV históricos.
