@@ -13,14 +13,16 @@ Herramientas para estudiar el uso de GitHub Agentic Workflows (`gh-aw`):
   Ver [instrucciones](scripts/README.md).
 - [`scripts/repo_fetch_issues.py`](scripts/repo_fetch_issues.py): descarga los
   issues de uno o varios repositorios (`repos.json`, `--repo`, `--csv`, filtros)
-  en bruto, página por página, y guarda las respuestas crudas en
-  `issues/{dueño}/{repo}/raw/` y un CSV índice en `issues/issues.csv`
-  (`repo_owner`, `repo_name`, `id_issue`, `link_issue`).
+  en bruto, página por página, guarda las respuestas crudas en
+  `issues/{dueño}/{repo}/raw/` y genera un CSV índice dividido en
+  `issues/issues_1.csv`, `issues_2.csv`, etc. (`repo_owner`, `repo_name`,
+  `id_issue`, `link_issue`; máximo 10.000 filas por archivo).
 - [`scripts/repo_filter_issues.py`](scripts/repo_filter_issues.py): separa los
   issues de las páginas crudas en `issues/{dueño}/{repo}/issues/issue_{número}.json`,
   guarda copias de solo los issues de `gh-aw` en
   `filtered_issues/{dueño}/{repo}/issues/` y genera
-  `filtered_issues/agentic_issues.csv`. Filtra solo título, descripción
+  `filtered_issues/filtered_issues_1.csv`, `filtered_issues_2.csv`, etc. (máximo
+  10.000 filas por archivo). Filtra solo título, descripción
   y etiquetas; las keywords se pueden reemplazar con `--keywords` (por ejemplo,
   `scripts/keywords.csv`). Sin consultar la API.
   Ver [instrucciones](scripts/README.md).

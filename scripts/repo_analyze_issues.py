@@ -2,10 +2,11 @@
 """
 repo_analyze_issues.py — Analiza los issues de proyectos que usan gh-aw.
 
-Lee el CSV generado por `repo_filter_issues.py`
-(`filtered_issues/agentic_issues.csv` por defecto), consulta cada issue en la
-API de GitHub para obtener autor, etiquetas, estado, cierre y comentarios, y
-produce un CSV enriquecido más resúmenes para responder:
+Lee los CSV generados por `repo_filter_issues.py`
+(`filtered_issues/filtered_issues_1.csv`, `filtered_issues_2.csv`, etc. por
+defecto), consulta cada issue en la API de GitHub para obtener autor, etiquetas,
+estado, cierre y comentarios, y produce un CSV enriquecido más resúmenes para
+responder:
 
 - ¿El issue lo creó automáticamente GitHub Agentic Workflows o una persona?
 - ¿Qué tipo de problema es (fallo, falta de safe outputs, lock desactualizado,
@@ -61,9 +62,10 @@ from repo_search_agentic import (
     load_and_report_token,
     utc_now,
 )
+from csv_parts import existing_csv_parts
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_INPUT = PROJECT_ROOT / "filtered_issues" / "agentic_issues.csv"
+DEFAULT_INPUT = PROJECT_ROOT / "filtered_issues" / "filtered_issues.csv"
 DEFAULT_OUT_DIR = PROJECT_ROOT / "analysis"
 
 CACHE_VERSION = 1
@@ -373,11 +375,37 @@ def split_labels(text: str | None) -> list[str]:
     return [item.strip() for item in re.split(r"[;|]", text or "") if item.strip()]
 
 
+def input_csv_files(path: Path) -> list[Path]:
+    """Resuelve la entrada a una lista de archivos CSV.
+
+    Acepta la ruta base (`filtered_issues/filtered_issues.csv`), un archivo
+    concreto o un directorio. Si existen partes `_1`, `_2`, etc., se leen en
+    orden y se ignoran el archivo base y los históricos.
+    """
+    if path.is_dir():
+        preferred = existing_csv_parts(path / "filtered_issues.csv")
+        if preferred:
+            return preferred
+        legacy = path / "agentic_issues.csv"
+        if legacy.is_file():
+            return [legacy]
+        return sorted(
+            candidate for candidate in path.glob("*.csv") if candidate.is_file()
+        )
+
+    parts = existing_csv_parts(path)
+    if parts:
+        return parts
+    return [path] if path.is_file() else []
+
+
 def read_rows(path: Path, limit: int | None) -> list[dict[str, str]]:
-    with path.open(encoding="utf-8", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    if limit is not None:
-        rows = rows[:limit]
+    rows: list[dict[str, str]] = []
+    for file in input_csv_files(path):
+        with file.open(encoding="utf-8", newline="") as handle:
+            rows.extend(csv.DictReader(handle))
+        if limit is not None and len(rows) >= limit:
+            return rows[:limit]
     return rows
 
 
@@ -1288,7 +1316,8 @@ def command_analyze(args: argparse.Namespace) -> int:
     cache_dir = out_dir / ".cache"
     comments_mode = args.comments
 
-    if not input_path.exists():
+    input_files = input_csv_files(input_path)
+    if not input_files:
         print(f"Error: no existe la entrada {display_path(input_path)}", file=sys.stderr)
         print(
             "Generala primero con scripts/repo_filter_issues.py.",
@@ -1481,8 +1510,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--input",
         default=str(DEFAULT_INPUT),
         help=(
-            "CSV de entrada con issues (por defecto: "
-            "filtered_issues/agentic_issues.csv)"
+            "CSV de entrada con issues, su ruta base o su directorio. Si "
+            "existen partes filtered_issues_1.csv, filtered_issues_2.csv, etc., "
+            "se leen todas en orden (por defecto: "
+            "filtered_issues/filtered_issues.csv)"
         ),
     )
     parser.add_argument(

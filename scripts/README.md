@@ -10,12 +10,15 @@ Seis scripts separados:
   reportes Markdown con las últimas ejecuciones de GitHub Actions.
 - [`repo_fetch_issues.py`](repo_fetch_issues.py): descarga todos los issues de
   los repositorios en bruto, página por página, guarda la respuesta cruda en
-  `issues/{dueño}/{repo}/raw/` y genera un CSV índice en `issues/issues.csv`.
+  `issues/{dueño}/{repo}/raw/` y genera un CSV índice dividido en
+  `issues/issues_1.csv`, `issues_2.csv`, etc. (máximo 10.000 filas por archivo).
   No genera los JSON individuales; eso lo hace `repo_filter_issues.py`.
 - [`repo_filter_issues.py`](repo_filter_issues.py): lee las páginas crudas,
   separa cada issue en `issues/{dueño}/{repo}/issues/issue_{número}.json` y guarda
   también en `filtered_issues/{dueño}/{repo}/issues/` una copia de solo los issues
-  relacionados con `gh-aw`, además del CSV combinado. Filtra por título,
+  relacionados con `gh-aw`, además de un CSV combinado dividido en
+  `filtered_issues/filtered_issues_1.csv`, `filtered_issues_2.csv`, etc. (máximo
+  10.000 filas por archivo). Filtra por título,
   descripción y etiquetas, con keywords propias mediante `--keywords`, sin
   consultar la API.
 - [`repo_analyze_issues.py`](repo_analyze_issues.py): enriquece los issues
@@ -321,7 +324,8 @@ jerarquía `{dueño}/{repo}`:
 
 ```text
 issues/
-├── issues.csv
+├── issues_1.csv
+├── issues_2.csv
 └── PowerShell/
     └── vscode-powershell/
         └── raw/
@@ -329,12 +333,13 @@ issues/
             └── page_0002.json
 ```
 
-`repo_fetch_issues.py` escribe las páginas crudas y un CSV índice combinado:
+`repo_fetch_issues.py` escribe las páginas crudas y un CSV índice combinado
+dividido en partes de hasta 10.000 filas de datos:
 
 | Archivo | Contenido |
 |---|---|
 | `raw/page_NNNN.json` | Respuesta cruda de cada página de la API, tal como la devuelve GitHub |
-| `issues.csv` | Índice de todos los issues: `repo_owner`, `repo_name`, `id_issue`, `link_issue` |
+| `issues_N.csv` | Índice de todos los issues: `repo_owner`, `repo_name`, `id_issue`, `link_issue` |
 
 Los archivos crudos conservan también los pull requests, porque son la respuesta
 original de GitHub. El CSV índice, en cambio, incluye solo issues y se regenera a
@@ -353,7 +358,8 @@ La carpeta `raw/` de cada repositorio se actualiza de forma segura: las páginas
 nuevas se descargan en una carpeta temporal y solo reemplazan a las anteriores
 si la descarga termina bien. El CSV índice se regenera al final a partir de las
 páginas crudas actualizadas; `--issues-csv ARCHIVO.csv` permite cambiar su ruta
-(por defecto `issues/issues.csv`). Los JSON individuales de
+base (por defecto `issues/issues.csv`, que produce `issues_1.csv`,
+`issues_2.csv`, etc.). Los JSON individuales de
 `repo_filter_issues.py` se regeneran después a partir de esas páginas.
 
 La paginación sigue los headers `Link` de GitHub. En repositorios con muchísimos
@@ -365,7 +371,7 @@ cursor.
 
 ```bash
 # Leer raw/page_*.json, escribir issue_*.json por repositorio y generar
-# filtered_issues/agentic_issues.csv (sin llamar a la API)
+# filtered_issues/filtered_issues_1.csv, _2.csv, etc. (sin llamar a la API)
 python scripts/repo_filter_issues.py
 
 # Usar solo las páginas crudas
@@ -410,7 +416,8 @@ issues/PowerShell/vscode-powershell/     (todos los issues)
     └── issue_124.json
 
 filtered_issues/                         (solo agentic workflows)
-├── agentic_issues.csv
+├── filtered_issues_1.csv
+├── filtered_issues_2.csv
 └── PowerShell/
     └── vscode-powershell/
         └── issues/
@@ -423,11 +430,12 @@ subconjunto (por ejemplo, una página concreta), los JSON existentes se conserva
 Lo mismo vale para las copias filtradas: al reprocesar todas las páginas se
 quitan las que ya no coinciden.
 
-La salida por defecto es `filtered_issues/agentic_issues.csv`, en su propia
-carpeta, para no mezclarla con los datos originales de `issues/`. Las copias
-filtradas van a `filtered_issues/{dueño}/{repo}/issues/issue_{número}.json`, al
-lado del CSV. `--out` cambia la ruta del CSV y también la carpeta base de las
-copias;
+La salida por defecto es `filtered_issues/filtered_issues.csv`, que se divide en
+partes de hasta 10.000 filas (`filtered_issues_1.csv`, `filtered_issues_2.csv`,
+etc.) en su propia carpeta, para no mezclarla con los datos originales de
+`issues/`. Las copias filtradas van a
+`filtered_issues/{dueño}/{repo}/issues/issue_{número}.json`, al lado de los CSV.
+`--out` cambia la ruta base del CSV y también la carpeta base de las copias;
 `--filtered-json-dir DIR` permite indicar otra base. Con `--no-filtered-json` se
 omiten las copias y solo se escribe el CSV.
 
@@ -492,7 +500,7 @@ mayor cantidad de datos disponibles.
 ### 6. Analizar los issues filtrados
 
 ```bash
-# Analizar filtered_issues/agentic_issues.csv -> analysis/
+# Analizar filtered_issues/filtered_issues_1.csv, _2.csv, etc. -> analysis/
 python scripts/repo_analyze_issues.py
 
 # Probar con los primeros 10 issues
@@ -510,8 +518,8 @@ python scripts/repo_analyze_issues.py \
 ```
 
 El script lee el CSV filtrado (por defecto
-`filtered_issues/agentic_issues.csv`), consulta cada issue en la API y escribe
-en `analysis/`:
+`filtered_issues/filtered_issues.csv` y sus partes `filtered_issues_N.csv`),
+consulta cada issue en la API y escribe en `analysis/`:
 
 | Archivo | Contenido |
 |---|---|

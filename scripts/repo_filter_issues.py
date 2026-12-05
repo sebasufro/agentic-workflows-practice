@@ -19,7 +19,8 @@ issues que coinciden** con el filtro en la carpeta de su repositorio dentro de
 `filtered_issues/`:
 
     filtered_issues/
-    ├── agentic_issues.csv
+    ├── filtered_issues_1.csv
+    ├── filtered_issues_2.csv
     └── {dueño}/{repo}/
         └── issues/
             └── issue_123.json   (solo issues de agentic workflows)
@@ -41,9 +42,11 @@ de cada issue (no en comentarios ni en otros campos):
 Las palabras clave se pueden reemplazar por un archivo externo con `--keywords`
 (CSV, TXT o JSON), por ejemplo `scripts/keywords.csv`.
 
-El resultado es un CSV combinado en `filtered_issues/agentic_issues.csv` con las
-filas que coinciden y una columna `coincidencias` que indica por qué se incluyó
-cada issue. Todo se hace con datos locales: no se consulta la API.
+El resultado es un CSV combinado en `filtered_issues/filtered_issues.csv`,
+dividido en partes de hasta 10.000 filas de datos (`filtered_issues_1.csv`,
+`filtered_issues_2.csv`, etc.), con las filas que coinciden y una columna
+`coincidencias` que indica por qué se incluyó cada issue. Todo se hace con datos
+locales: no se consulta la API.
 
 También puede leer los `issue_*.json` ya existentes (`--source json`) o los CSV
 históricos (`--source csv`). En modo `auto` usa primero las páginas crudas,
@@ -74,10 +77,17 @@ import sys
 from pathlib import Path
 from typing import Any, Iterator
 
+from csv_parts import (
+    MAX_CSV_DATA_ROWS,
+    csv_part_paths,
+    is_csv_part_of,
+    write_csv_parts,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT_DIR = PROJECT_ROOT / "issues"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "filtered_issues"
-DEFAULT_OUTPUT = DEFAULT_OUTPUT_DIR / "agentic_issues.csv"
+DEFAULT_OUTPUT = DEFAULT_OUTPUT_DIR / "filtered_issues.csv"
 RAW_DIR_NAME = "raw"
 ISSUES_DIR_NAME = "issues"
 
@@ -136,6 +146,7 @@ def is_issue_index_csv(path: Path) -> bool:
         return False
     return tuple(field.strip() for field in header) == ISSUE_INDEX_FIELDS
 
+
 def input_files(
     path: Path,
     output: Path,
@@ -189,7 +200,7 @@ def input_files(
         csv_files = [
             file
             for file in sorted(path.rglob("*.csv"))
-            if file.resolve() != output_resolved
+            if not is_csv_part_of(file, output)
             and not is_issue_index_csv(file)
         ]
 
@@ -1016,17 +1027,11 @@ def command_filter(args: argparse.Namespace) -> int:
                     f"{sum(len(n) for n in group_filtered.values())} JSON filtrados"
                 )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = output_path.with_name(output_path.name + ".tmp")
-    with temp_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=output_fields(fields_order),
-            extrasaction="ignore",
-        )
-        writer.writeheader()
-        writer.writerows(matches_rows)
-    os.replace(temp_path, output_path)
+    csv_paths = write_csv_parts(
+        output_path,
+        output_fields(fields_order),
+        matches_rows,
+    )
 
     if verbose:
         print()
@@ -1037,7 +1042,14 @@ def command_filter(args: argparse.Namespace) -> int:
         print(f"Archivos CSV leídos: {len(csv_files)}")
         print(f"Issues revisados: {scanned}")
         print(f"Coincidencias: {len(matches_rows)}")
-        print(f"CSV filtrado: {display_path(output_path)}")
+        if len(csv_paths) == 1:
+            print(f"CSV filtrado: {display_path(csv_paths[0])}")
+        else:
+            print(
+                f"CSV filtrado: {display_path(csv_paths[0])} ... "
+                f"{display_path(csv_paths[-1])} "
+                f"({len(csv_paths)} archivos de hasta {MAX_CSV_DATA_ROWS} filas)"
+            )
 
     if read_errors:
         print(f"Archivos con error de lectura: {read_errors}", file=sys.stderr)
@@ -1065,8 +1077,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         default=str(DEFAULT_OUTPUT),
         help=(
-            "CSV filtrado de salida "
-            "(por defecto: filtered_issues/agentic_issues.csv)"
+            "Ruta base del CSV filtrado de salida; se escribe en partes de "
+            "hasta 10.000 filas como filtered_issues_1.csv, "
+            "filtered_issues_2.csv, etc. "
+            "(por defecto: filtered_issues/filtered_issues.csv)"
         ),
     )
     parser.add_argument(

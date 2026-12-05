@@ -4,10 +4,12 @@ repo_fetch_issues.py — Descarga los issues en bruto, página por página.
 
 Para cada repositorio se crea una carpeta dentro de `issues/` con la jerarquía
 `{dueño}/{repo}`. El script guarda la respuesta cruda de cada página de la API y
-un CSV índice con todos los issues descargados:
+un CSV índice con todos los issues descargados, dividido en archivos de hasta
+10.000 filas de datos:
 
     issues/
-    ├── issues.csv
+    ├── issues_1.csv
+    ├── issues_2.csv
     └── {dueño}/
         └── {repo}/
             └── raw/
@@ -16,10 +18,11 @@ un CSV índice con todos los issues descargados:
 
 Los archivos crudos conservan issues y pull requests tal como los devuelve
 GitHub. El CSV índice tiene las columnas `repo_owner`, `repo_name`, `id_issue` y
-`link_issue`; se regenera a partir de todas las páginas crudas disponibles y no
-incluye pull requests. El parseo de cada página, la creación de los
-`issue_{número}.json` individuales en `issues/{dueño}/{repo}/issues/` y el
-filtrado quedan a cargo de `repo_filter_issues.py`.
+`link_issue`; se regenera a partir de todas las páginas crudas disponibles, no
+incluye pull requests y se enumera como `issues_1.csv`, `issues_2.csv`, etc. El
+parseo de cada página, la creación de los `issue_{número}.json` individuales en
+`issues/{dueño}/{repo}/issues/` y el filtrado quedan a cargo de
+`repo_filter_issues.py`.
 
 Las páginas se descargan siguiendo los headers `Link` de GitHub. En repositorios
 con muchísimos issues GitHub usa paginación por cursor (`after`/`before`) y
@@ -81,6 +84,7 @@ from repo_search_agentic import (
     build_api,
     load_and_report_token,
 )
+from csv_parts import MAX_CSV_DATA_ROWS, csv_part_paths, write_csv_parts
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ISSUES_DIR = PROJECT_ROOT / "issues"
@@ -435,18 +439,14 @@ def collect_issue_rows(issues_dir: Path) -> list[dict[str, str]]:
     return [row for _, row in sorted(entries.values(), key=lambda entry: entry[0])]
 
 
-def write_issues_csv(issues_dir: Path, output_path: Path) -> int:
-    """Genera el CSV índice de issues de forma atómica y devuelve cuántos escribió."""
+def write_issues_csv(
+    issues_dir: Path,
+    output_path: Path,
+) -> tuple[int, list[Path]]:
+    """Genera el CSV índice dividido y devuelve (filas, archivos escritos)."""
     rows = collect_issue_rows(issues_dir)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    temp_path = output_path.with_name(output_path.name + ".tmp")
-    with temp_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=ISSUES_CSV_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
-    os.replace(temp_path, output_path)
-    return len(rows)
+    paths = write_csv_parts(output_path, ISSUES_CSV_FIELDS, rows)
+    return len(rows), paths
 
 
 # --------------------------------------------------------------------------- #
@@ -656,7 +656,11 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
         for repo in selected:
             repo_dir = repository_dirs[repo]
             print(f"{repo} -> {display_output_path(repo_dir / RAW_DIR_NAME)}/")
-        print(f"CSV de issues -> {display_output_path(issues_csv_path)}")
+        first_csv = csv_part_paths(issues_csv_path, 1)[0]
+        print(
+            f"CSV de issues -> {display_output_path(first_csv)} "
+            f"(partes de hasta {MAX_CSV_DATA_ROWS} filas)"
+        )
         return 0
 
     api = build_api(args)
@@ -673,6 +677,7 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
     processed = 0
     errors: list[tuple[str, str]] = []
     csv_issues = 0
+    csv_files: list[Path] = []
 
     try:
         for position, repo in enumerate(selected, 1):
@@ -700,7 +705,7 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
             processed += 1
     finally:
         try:
-            csv_issues = write_issues_csv(issues_dir, issues_csv_path)
+            csv_issues, csv_files = write_issues_csv(issues_dir, issues_csv_path)
         except OSError as exc:
             print(
                 f"  aviso: no se pudo escribir "
@@ -714,10 +719,16 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
         print(f"Páginas crudas: {total_pages}")
         print(f"Elementos descargados: {total_items} ({total_prs} PRs)")
         print(f"Salida: {display_output_path(issues_dir)}/{{dueño}}/{{repo}}/raw/")
-        print(
-            f"CSV de issues: {display_output_path(issues_csv_path)} "
-            f"({csv_issues} issues)"
-        )
+        if csv_files:
+            first_csv = display_output_path(csv_files[0])
+            if len(csv_files) == 1:
+                print(f"CSV de issues: {first_csv} ({csv_issues} issues)")
+            else:
+                last_csv = display_output_path(csv_files[-1])
+                print(
+                    f"CSV de issues: {first_csv} ... {last_csv} "
+                    f"({csv_issues} issues en {len(csv_files)} archivos)"
+                )
 
     if errors:
         print(f"Repositorios con error: {len(errors)}", file=sys.stderr)
@@ -732,8 +743,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Descarga los issues de uno o varios repositorios en bruto, por "
             "páginas, los guarda en issues/{dueño}/{repo}/raw/ y genera un "
-            "CSV índice en issues/issues.csv. El parseo y el filtrado los hace "
-            "repo_filter_issues.py."
+            "CSV índice dividido en issues_1.csv, issues_2.csv, etc. (máximo "
+            "10.000 filas de datos por archivo). El parseo y el filtrado los "
+            "hace repo_filter_issues.py."
         )
     )
     parser.add_argument(
@@ -813,8 +825,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--issues-csv",
         metavar="ARCHIVO.csv",
         help=(
-            "CSV índice de issues con repo_owner, repo_name, id_issue y "
-            "link_issue (por defecto: <issues-dir>/issues.csv)"
+            "Ruta base del CSV índice de issues con repo_owner, repo_name, "
+            "id_issue y link_issue. Se escribe en partes de hasta 10.000 filas "
+            "como issues_1.csv, issues_2.csv, etc. "
+            "(por defecto: <issues-dir>/issues.csv)"
         ),
     )
     parser.add_argument(
