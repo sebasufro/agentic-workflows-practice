@@ -12,6 +12,8 @@ Seis scripts separados:
   los repositorios en bruto, página por página, guarda la respuesta cruda en
   `issues/{dueño}/{repo}/raw/` y genera un CSV índice dividido en
   `issues/issues_1.csv`, `issues_2.csv`, etc. (máximo 10.000 filas por archivo).
+  Los errores de lectura por `IncompleteRead` se anotan en
+  `repo_list/repo_errors.txt`.
   No genera los JSON individuales; eso lo hace `repo_filter_issues.py`.
 - [`repo_filter_issues.py`](repo_filter_issues.py): lee las páginas crudas,
   separa cada issue en `issues/{dueño}/{repo}/issues/issue_{número}.json` y guarda
@@ -346,6 +348,19 @@ original de GitHub. El CSV índice, en cambio, incluye solo issues y se regenera
 partir de todas las páginas crudas disponibles en la carpeta de entrada. El
 parseo, la creación de los `issue_{número}.json` y el descarte de pull requests
 los hace `repo_filter_issues.py`.
+
+Si una página falla al leerse por `IncompleteRead`, el repositorio se anota en
+`repo_list/repo_errors.txt` con la cantidad de páginas que se alcanzaron a leer y
+el mensaje del error:
+
+```text
+{dueño}/{repo} - error al leer luego de {N} paginas de issues - IncompleteRead(...)
+```
+
+`--errors-file ARCHIVO.txt` permite cambiar esa ruta. El registro conserva los
+errores de repositorios que no se procesaron en la ejecución actual y elimina los
+de aquellos que ahora se leyeron correctamente; así se puede escanear en varias
+partes sin perder los errores de las partes anteriores.
 
 El script consulta `GET /repos/{owner}/{repo}/issues?state=all` y recorre todas
 las páginas siguiendo los headers `Link`.

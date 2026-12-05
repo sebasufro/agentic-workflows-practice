@@ -24,6 +24,14 @@ parseo de cada página, la creación de los `issue_{número}.json` individuales 
 `issues/{dueño}/{repo}/issues/` y el filtrado quedan a cargo de
 `repo_filter_issues.py`.
 
+Los repositorios que fallan al leer una página por `IncompleteRead` se anotan en
+`repo_list/repo_errors.txt` con este formato:
+
+    {dueño}/{repo} - error al leer luego de {N} paginas de issues - {mensaje}
+
+El registro conserva los errores de repositorios que no se procesaron en la
+ejecución actual y elimina los de aquellos que ahora se leyeron bien.
+
 Las páginas se descargan siguiendo los headers `Link` de GitHub. En repositorios
 con muchísimos issues GitHub usa paginación por cursor (`after`/`before`) y
 rechaza `page` a partir de la página 100; el script detecta ese caso y continúa
@@ -59,6 +67,10 @@ Ejemplos:
     python scripts/repo_fetch_issues.py \\
         --repo PowerShell/vscode-powershell --issues-csv /tmp/issues.csv
 
+    # Cambiar el registro de errores de lectura
+    python scripts/repo_fetch_issues.py \\
+        --repos-file repos.json --errors-file /tmp/repo_errors.txt
+
     # Ver la selección y las rutas de salida sin llamar a la API
     python scripts/repo_fetch_issues.py --repos-file repos.json --org PowerShell \\
         --limit 5 --dry-run
@@ -68,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import http.client
 import json
 import os
 import random
@@ -90,6 +103,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ISSUES_DIR = PROJECT_ROOT / "issues"
 RAW_DIR_NAME = "raw"
 DEFAULT_ISSUES_CSV_NAME = "issues.csv"
+DEFAULT_ERRORS_FILE = PROJECT_ROOT / "repo_list" / "repo_errors.txt"
 ISSUES_CSV_FIELDS = ("repo_owner", "repo_name", "id_issue", "link_issue")
 
 
@@ -366,6 +380,87 @@ def write_json_file(path: Path, data: Any) -> None:
     os.replace(temp_path, path)
 
 
+def parse_error_line(line: str) -> tuple[str, int, str] | None:
+    """Lee una línea del registro de errores (formato nuevo o anterior)."""
+    repo, separator, rest = line.partition(" - error al leer luego de ")
+    if not separator:
+        return None
+
+    pages_text, separator, message = rest.partition(" paginas de issues ")
+    if not separator:
+        return None
+
+    try:
+        pages = int(pages_text.strip())
+    except ValueError:
+        return None
+
+    message = message.strip()
+    if message.startswith("- "):
+        message = message[2:].strip()
+    elif message.startswith("(error: ") and message.endswith(")"):
+        message = message[len("(error: ") : -1].strip()
+
+    repo = repo.strip()
+    if not repo:
+        return None
+    return repo, pages, message
+
+
+def load_error_entries(path: Path) -> dict[str, tuple[str, int, str]]:
+    """Carga el registro anterior para conservar errores de otras ejecuciones."""
+    entries: dict[str, tuple[str, int, str]] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return entries
+
+    for line in text.splitlines():
+        parsed = parse_error_line(line)
+        if parsed is None:
+            continue
+        repo, pages, message = parsed
+        entries[repo.casefold()] = (repo, pages, message)
+    return entries
+
+
+def write_error_log(
+    path: Path,
+    entries: dict[str, tuple[str, int, str]],
+) -> None:
+    """Escribe el registro de repositorios con errores de lectura."""
+    lines = []
+    for repo, pages, message in sorted(
+        entries.values(), key=lambda item: item[0].casefold()
+    ):
+        clean_message = " ".join(message.splitlines()).strip()
+        lines.append(
+            f"{repo} - error al leer luego de {pages} paginas de issues "
+            f"- {clean_message}"
+        )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(path.name + ".tmp")
+    with temp_path.open("w", encoding="utf-8") as handle:
+        for line in lines:
+            handle.write(line + "\n")
+    os.replace(temp_path, path)
+
+
+def is_incomplete_read(exc: BaseException) -> bool:
+    """Detecta el error de lectura incompleta de `http.client`."""
+    return isinstance(exc, http.client.IncompleteRead) or "IncompleteRead" in str(exc)
+
+
+class PageReadError(RuntimeError):
+    """Fallo al leer una página; conserva cuántas páginas se completaron."""
+
+    def __init__(self, pages: int, original: BaseException) -> None:
+        self.pages = pages
+        self.original = original
+        super().__init__(str(original))
+
+
 def issue_repository_parts(
     item: dict[str, Any],
     page_file: Path,
@@ -474,7 +569,12 @@ def fetch_raw_pages(
 
     while True:
         page += 1
-        data, headers = api.get_json(url)
+        try:
+            data, headers = api.get_json(url)
+        except AuthenticationError:
+            raise
+        except Exception as exc:
+            raise PageReadError(pages_saved, exc) from exc
         if data is None:
             if verbose:
                 print("    sin issues o issues deshabilitados")
@@ -651,6 +751,21 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
         if args.issues_csv
         else issues_dir / DEFAULT_ISSUES_CSV_NAME
     )
+    errors_file_path = (
+        Path(args.errors_file)
+        if args.errors_file
+        else DEFAULT_ERRORS_FILE
+    )
+
+    try:
+        error_entries = load_error_entries(errors_file_path)
+    except OSError as exc:
+        print(
+            f"  aviso: no se pudo leer "
+            f"{display_output_path(errors_file_path)}: {exc}",
+            file=sys.stderr,
+        )
+        error_entries: dict[str, tuple[str, int, str]] = {}
 
     if args.dry_run:
         for repo in selected:
@@ -660,6 +775,10 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
         print(
             f"CSV de issues -> {display_output_path(first_csv)} "
             f"(partes de hasta {MAX_CSV_DATA_ROWS} filas)"
+        )
+        print(
+            f"Registro de errores de lectura -> "
+            f"{display_output_path(errors_file_path)}"
         )
         return 0
 
@@ -676,6 +795,7 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
     total_prs = 0
     processed = 0
     errors: list[tuple[str, str]] = []
+    read_errors: list[tuple[str, int, str]] = []
     csv_issues = 0
     csv_files: list[Path] = []
 
@@ -695,15 +815,38 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
             except AuthenticationError:
                 raise
             except Exception as exc:  # seguimos con el resto de repositorios
-                print(f"  error: {exc}", file=sys.stderr)
-                errors.append((repo, str(exc)))
+                original = getattr(exc, "original", exc)
+                pages_read = int(getattr(exc, "pages", 0))
+                print(f"  error: {original}", file=sys.stderr)
+                errors.append((repo, str(original)))
+                if is_incomplete_read(original):
+                    message = str(original)
+                    read_errors.append((repo, pages_read, message))
+                    error_entries[repo.casefold()] = (
+                        repo,
+                        pages_read,
+                        message,
+                    )
+                else:
+                    error_entries.pop(repo.casefold(), None)
                 continue
 
+            # Si el repositorio se leyó bien, su error anterior ya no aplica.
+            error_entries.pop(repo.casefold(), None)
             total_pages += pages
             total_items += raw_items
             total_prs += pull_requests
             processed += 1
     finally:
+        try:
+            write_error_log(errors_file_path, error_entries)
+        except OSError as exc:
+            print(
+                f"  aviso: no se pudo escribir "
+                f"{display_output_path(errors_file_path)}: {exc}",
+                file=sys.stderr,
+            )
+
         try:
             csv_issues, csv_files = write_issues_csv(issues_dir, issues_csv_path)
         except OSError as exc:
@@ -729,6 +872,11 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
                     f"CSV de issues: {first_csv} ... {last_csv} "
                     f"({csv_issues} issues en {len(csv_files)} archivos)"
                 )
+        if read_errors:
+            print(
+                f"Errores de lectura (IncompleteRead): {len(read_errors)} "
+                f"-> {display_output_path(errors_file_path)}"
+            )
 
     if errors:
         print(f"Repositorios con error: {len(errors)}", file=sys.stderr)
@@ -829,6 +977,16 @@ def build_parser() -> argparse.ArgumentParser:
             "id_issue y link_issue. Se escribe en partes de hasta 10.000 filas "
             "como issues_1.csv, issues_2.csv, etc. "
             "(por defecto: <issues-dir>/issues.csv)"
+        ),
+    )
+    parser.add_argument(
+        "--errors-file",
+        default=str(DEFAULT_ERRORS_FILE),
+        metavar="ARCHIVO.txt",
+        help=(
+            "Registro de repositorios que fallan al leer páginas por "
+            "IncompleteRead, con el número de páginas leídas y el mensaje. "
+            f"(por defecto: {display_output_path(DEFAULT_ERRORS_FILE)})"
         ),
     )
     parser.add_argument(
