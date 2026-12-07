@@ -18,7 +18,8 @@ Herramientas para estudiar el uso de GitHub Agentic Workflows (`gh-aw`):
   `issues/issues_1.csv`, `issues_2.csv`, etc. (`repo_owner`, `repo_name`,
   `id_issue`, `link_issue`; máximo 10.000 filas por archivo). Los repositorios
   que fallan al leer páginas por `IncompleteRead` se anotan en
-  `repo_list/repo_errors.txt`.
+  `repo_list/repo_errors.txt`. Con `--start` y `--end` se puede procesar solo un
+  rango de la lista (posiciones 1-based, inclusive).
 - [`scripts/repo_filter_issues.py`](scripts/repo_filter_issues.py): separa los
   issues de las páginas crudas en `issues/{dueño}/{repo}/issues/issue_{número}.json`,
   guarda copias de solo los issues de `gh-aw` en

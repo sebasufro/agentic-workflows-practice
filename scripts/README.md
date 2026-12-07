@@ -280,6 +280,10 @@ python scripts/repo_fetch_issues.py \
 python scripts/repo_fetch_issues.py \
   --repos-file repos.json --limit 10
 
+# Un rango concreto de la lista (posiciones 1-based, inclusive)
+python scripts/repo_fetch_issues.py \
+  --repos-file repos.json --start 101 --end 200
+
 # Repositorios desde cualquier CSV (por ejemplo, los que sí usan la herramienta)
 python scripts/repo_fetch_issues.py \
   --csv repo_list/repos_with_tool.csv
@@ -306,6 +310,12 @@ python scripts/repo_fetch_issues.py \
 solo, no carga `repos.json`. Sin ninguna de esas tres opciones, se lee
 `repos.json`. `--only`, `--exclude`, `--org`, `--limit`, `--sample` y `--seed`
 funcionan igual que en `repo_scan_actions.py batch`.
+
+`repo_fetch_issues.py` también acepta `--start N` y `--end M` para quedarse con
+un rango de la lista ya filtrada, contando desde 1 e incluyendo ambos extremos.
+Por ejemplo, `--start 101 --end 200` procesa los repositorios 101 a 200. El
+rango se aplica después de `--only`, `--exclude` y `--org`, y antes de `--sample`
+y `--limit`.
 
 Con `--csv ARCHIVO.csv` se leen repositorios desde cualquier CSV, sin importar
 las demás columnas. La detección automática acepta:

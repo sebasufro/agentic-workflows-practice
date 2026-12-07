@@ -52,6 +52,10 @@ Ejemplos:
     # Los primeros 10 de repos.json
     python scripts/repo_fetch_issues.py --repos-file repos.json --limit 10
 
+    # Del repositorio 101 al 200 de la lista (posiciones 1-based, inclusive)
+    python scripts/repo_fetch_issues.py --repos-file repos.json \\
+        --start 101 --end 200
+
     # Repositorios desde cualquier CSV (detecta repo_full_name, owner+repo, ...)
     python scripts/repo_fetch_issues.py --csv repo_list/repos_with_tool.csv
 
@@ -260,6 +264,8 @@ def select_repositories(
     only: list[str] | None = None,
     exclude: list[str] | None = None,
     orgs: list[str] | None = None,
+    start: int | None = None,
+    end: int | None = None,
     limit: int | None = None,
     sample: int | None = None,
     seed: int | None = None,
@@ -280,6 +286,11 @@ def select_repositories(
         if org_set and owner not in org_set:
             continue
         selected.append(repo)
+
+    if start is not None or end is not None:
+        first = (start or 1) - 1
+        last = end if end is not None else len(selected)
+        selected = selected[first:last]
 
     if sample is not None and sample < len(selected):
         selected = sorted(random.Random(seed).sample(selected, sample))
@@ -681,6 +692,19 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
     if args.sample is not None and args.sample < 0:
         print("Error: --sample debe ser >= 0.", file=sys.stderr)
         return 2
+    if args.start is not None and args.start < 1:
+        print("Error: --start debe ser >= 1.", file=sys.stderr)
+        return 2
+    if args.end is not None and args.end < 1:
+        print("Error: --end debe ser >= 1.", file=sys.stderr)
+        return 2
+    if (
+        args.start is not None
+        and args.end is not None
+        and args.end < args.start
+    ):
+        print("Error: --end debe ser >= --start.", file=sys.stderr)
+        return 2
 
     issues_dir = Path(args.issues_dir)
 
@@ -712,6 +736,8 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
         only=args.only,
         exclude=args.exclude,
         orgs=args.org,
+        start=args.start,
+        end=args.end,
         limit=args.limit,
         sample=args.sample,
         seed=args.seed,
@@ -947,6 +973,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="OWNER",
         help="Incluir solo repositorios de esta organización/usuario (repetible)",
+    )
+    parser.add_argument(
+        "--start",
+        type=int,
+        metavar="N",
+        help=(
+            "Primer repositorio de la lista filtrada, contando desde 1 "
+            "(inclusive)"
+        ),
+    )
+    parser.add_argument(
+        "--end",
+        type=int,
+        metavar="N",
+        help=(
+            "Último repositorio de la lista filtrada, contando desde 1 "
+            "(inclusive)"
+        ),
     )
     parser.add_argument(
         "--limit",
