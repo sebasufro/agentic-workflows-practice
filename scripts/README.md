@@ -284,6 +284,11 @@ python scripts/repo_fetch_issues.py \
 python scripts/repo_fetch_issues.py \
   --repos-file repos.json --start 101 --end 200
 
+# Reanudar una ejecución cortada (omite los ya descargados y continúa los
+# que quedaron con .raw.tmp)
+python scripts/repo_fetch_issues.py \
+  --repos-file repos.json --resume
+
 # Repositorios desde cualquier CSV (por ejemplo, los que sí usan la herramienta)
 python scripts/repo_fetch_issues.py \
   --csv repo_list/repos_with_tool.csv
@@ -386,6 +391,21 @@ páginas crudas actualizadas; `--issues-csv ARCHIVO.csv` permite cambiar su ruta
 base (por defecto `issues/issues.csv`, que produce `issues_1.csv`,
 `issues_2.csv`, etc.). Los JSON individuales de
 `repo_filter_issues.py` se regeneran después a partir de esas páginas.
+
+Con `--resume` se puede continuar una ejecución que se cortó (por ejemplo, con
+Ctrl+C o por un error de red):
+
+- los repositorios ya descargados por completo se dejan como están;
+- los que quedaron con una carpeta `.raw.tmp` se retoman desde la última página
+  guardada, sin volver a pedir las anteriores;
+- los que figuran en el registro de errores o tienen un estado incompleto se
+  reintentan;
+- los repositorios nuevos de la lista se descargan normalmente.
+
+El estado de cada descarga se guarda en `issues/{dueño}/{repo}/.fetch.json` y el
+cursor de la página siguiente en `raw/` temporal (`progress.json`). Sin
+`--resume`, el comportamiento sigue siendo el anterior: cada repositorio
+seleccionado se vuelve a descargar completo.
 
 La paginación sigue los headers `Link` de GitHub. En repositorios con muchísimos
 issues, GitHub usa paginación por cursor (`after`/`before`) y rechaza `page` a
@@ -517,10 +537,13 @@ archivo. Se aceptan:
 Si el archivo no tiene columna de etiquetas, los mismos términos se usan para
 revisar título, descripción y etiquetas. Las opciones `--keyword`, `--label` y
 `--include-pipeline` se suman encima de lo que venga del archivo.
-El CSV de salida conserva las columnas de entrada y agrega `coincidencias`, que
-indica qué palabra clave o etiqueta hizo coincidir cada issue. Si dos archivos
-de entrada contienen el mismo `link_issue`, se conserva una sola fila, con la
-mayor cantidad de datos disponibles.
+Por defecto, el CSV de salida usa el mismo formato compacto que
+`repo_fetch_issues.py` (`repo_owner`, `repo_name`, `id_issue`, `link_issue`) y
+agrega `salida` y `coincidencias` (qué palabra clave o etiqueta hizo coincidir
+cada issue). Si necesitás conservar también el título, descripción, etiquetas y
+otras columnas, usá `--full-csv`. Si dos archivos de entrada contienen el mismo
+`link_issue`, se conserva una sola fila, con la mayor cantidad de datos
+disponibles.
 
 ### 6. Analizar los issues filtrados
 

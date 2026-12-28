@@ -364,8 +364,8 @@ def parse_issue_target(row: dict[str, str]) -> tuple[str, str, str] | None:
         return match.group(1), match.group(2), match.group(3)
 
     number_match = re.search(r"/issues/(\d+)", link)
-    owner = (row.get("dueño_repositorio") or "").strip()
-    name = (row.get("nombre_repositorio") or "").strip()
+    owner = (row.get("repo_owner") or row.get("dueño_repositorio") or "").strip()
+    name = (row.get("repo_name") or row.get("nombre_repositorio") or "").strip()
     if number_match and owner and name:
         return owner, name, number_match.group(1)
     return None
@@ -509,12 +509,12 @@ def issue_from_row(row: dict[str, str], number: str) -> dict[str, Any]:
         "title": row.get("titulo") or "",
         "html_url": row.get("link_issue") or "",
         "body": row.get("descripcion") or "",
-        "state": row.get("salida") or "",
-        "state_reason": None,
-        "created_at": None,
-        "closed_at": None,
-        "comments": 0,
-        "author": None,
+        "state": row.get("estado") or row.get("salida") or "",
+        "state_reason": row.get("motivo_estado") or None,
+        "created_at": normalize_timestamp(row.get("creado_en")),
+        "closed_at": normalize_timestamp(row.get("cerrado_en")),
+        "comments": as_int(row.get("comentarios")),
+        "author": row.get("creado_por") or None,
         "author_type": None,
         "closed_by": None,
         "closed_by_type": None,
@@ -789,8 +789,8 @@ def classify_issue(
     ]
     closing_comment = human_comments[-1] if human_comments else (comments[-1] if comments else {})
 
-    owner = row.get("dueño_repositorio") or ""
-    name = row.get("nombre_repositorio") or ""
+    owner = row.get("repo_owner") or row.get("dueño_repositorio") or ""
+    name = row.get("repo_name") or row.get("nombre_repositorio") or ""
 
     return {
         "dueño_repositorio": owner,
@@ -1410,8 +1410,8 @@ def command_analyze(args: argparse.Namespace) -> int:
 
     results.sort(
         key=lambda item: (
-            item["dueño_repositorio"].lower(),
-            item["nombre_repositorio"].lower(),
+            (item.get("dueño_repositorio") or item.get("repo_owner") or "").lower(),
+            (item.get("nombre_repositorio") or item.get("repo_name") or "").lower(),
             int(item["numero_issue"]) if str(item["numero_issue"]).isdigit() else 0,
         )
     )

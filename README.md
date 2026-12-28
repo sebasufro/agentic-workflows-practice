@@ -19,15 +19,19 @@ Herramientas para estudiar el uso de GitHub Agentic Workflows (`gh-aw`):
   `id_issue`, `link_issue`; máximo 10.000 filas por archivo). Los repositorios
   que fallan al leer páginas por `IncompleteRead` se anotan en
   `repo_list/repo_errors.txt`. Con `--start` y `--end` se puede procesar solo un
-  rango de la lista (posiciones 1-based, inclusive).
+  rango de la lista (posiciones 1-based, inclusive) y con `--resume` se reanuda
+  una ejecución cortada: omite los repositorios ya descargados y continúa los
+  que quedaron con `.raw.tmp`.
 - [`scripts/repo_filter_issues.py`](scripts/repo_filter_issues.py): separa los
   issues de las páginas crudas en `issues/{dueño}/{repo}/issues/issue_{número}.json`,
   guarda copias de solo los issues de `gh-aw` en
   `filtered_issues/{dueño}/{repo}/issues/` y genera
   `filtered_issues/filtered_issues_1.csv`, `filtered_issues_2.csv`, etc. (máximo
-  10.000 filas por archivo). Filtra solo título, descripción
-  y etiquetas; las keywords se pueden reemplazar con `--keywords` (por ejemplo,
-  `scripts/keywords.csv`). Sin consultar la API.
+  10.000 filas por archivo). El CSV usa el mismo formato compacto que
+  `repo_fetch_issues.py` (`repo_owner`, `repo_name`, `id_issue`, `link_issue`) y
+  agrega `salida` y `coincidencias`; con `--full-csv` conserva todas las columnas.
+  Filtra solo título, descripción y etiquetas; las keywords se pueden reemplazar
+  con `--keywords` (por ejemplo, `scripts/keywords.csv`). Sin consultar la API.
   Ver [instrucciones](scripts/README.md).
 - [`scripts/repo_analyze_issues.py`](scripts/repo_analyze_issues.py): clasifica
   los issues filtrados por origen (automático de `gh-aw` o humano), tipo de

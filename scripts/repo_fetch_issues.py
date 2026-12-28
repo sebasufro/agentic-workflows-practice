@@ -39,7 +39,10 @@ solo con el cursor.
 
 La carpeta `raw/` se actualiza de forma segura: si la descarga falla a mitad de
 camino se conservan las páginas anteriores; si termina bien, se reemplazan por
-las nuevas.
+las nuevas. Con `--resume` se puede continuar una ejecución cortada: los
+repositorios ya descargados se omiten, los que quedaron con `.raw.tmp` se
+retoman desde la última página guardada y los que tienen errores previos se
+reintentan.
 
 Ejemplos:
 
@@ -55,6 +58,10 @@ Ejemplos:
     # Del repositorio 101 al 200 de la lista (posiciones 1-based, inclusive)
     python scripts/repo_fetch_issues.py --repos-file repos.json \\
         --start 101 --end 200
+
+    # Reanudar una ejecución cortada: omite los repos completos y continúa
+    # los que quedaron con .raw.tmp
+    python scripts/repo_fetch_issues.py --repos-file repos.json --resume
 
     # Repositorios desde cualquier CSV (detecta repo_full_name, owner+repo, ...)
     python scripts/repo_fetch_issues.py --csv repo_list/repos_with_tool.csv
@@ -92,6 +99,7 @@ import re
 import shutil
 import sys
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +114,10 @@ from csv_parts import MAX_CSV_DATA_ROWS, csv_part_paths, write_csv_parts
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ISSUES_DIR = PROJECT_ROOT / "issues"
 RAW_DIR_NAME = "raw"
+STAGING_DIR_NAME = ".raw.tmp"
+OLD_DIR_NAME = ".raw.old"
+STATE_FILE_NAME = ".fetch.json"
+PROGRESS_FILE_NAME = "progress.json"
 DEFAULT_ISSUES_CSV_NAME = "issues.csv"
 DEFAULT_ERRORS_FILE = PROJECT_ROOT / "repo_list" / "repo_errors.txt"
 ISSUES_CSV_FIELDS = ("repo_owner", "repo_name", "id_issue", "link_issue")
@@ -391,6 +403,135 @@ def write_json_file(path: Path, data: Any) -> None:
     os.replace(temp_path, path)
 
 
+# --------------------------------------------------------------------------- #
+# Reanudación de descargas
+# --------------------------------------------------------------------------- #
+
+
+def load_fetch_state(repo_dir: Path) -> dict[str, Any] | None:
+    """Carga el estado de la última descarga de un repositorio, si existe."""
+    try:
+        data = json.loads(
+            (repo_dir / STATE_FILE_NAME).read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_fetch_state(
+    repo_dir: Path,
+    status: str,
+    **details: Any,
+) -> None:
+    """Guarda de forma atómica el estado de la última descarga."""
+    payload: dict[str, Any] = {
+        "status": status,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    payload.update(details)
+    try:
+        write_json_file(repo_dir / STATE_FILE_NAME, payload)
+    except OSError as exc:
+        print(
+            f"  aviso: no se pudo guardar el estado de descarga en "
+            f"{display_output_path(repo_dir / STATE_FILE_NAME)}: {exc}",
+            file=sys.stderr,
+        )
+
+
+def raw_has_pages(repo_dir: Path) -> bool:
+    """Indica si la carpeta raw/ ya tiene al menos una página descargada."""
+    raw_dir = repo_dir / RAW_DIR_NAME
+    return raw_dir.is_dir() and any(raw_dir.glob("page_*.json"))
+
+
+def resume_decision(
+    repo_dir: Path,
+    repo: str,
+    error_entries: dict[str, tuple[str, int, str]],
+) -> tuple[bool, str]:
+    """Decide si hay que descargar (True) u omitir (False) con --resume.
+
+    Se reintentan las descargas interrumpidas (`.raw.tmp`), los repositorios
+    con errores de lectura previos y los estados incompletos. Los repositorios
+    ya descargados por completo se dejan como están.
+    """
+    if (repo_dir / STAGING_DIR_NAME).exists():
+        return True, "descarga interrumpida (.raw.tmp)"
+
+    if repo.casefold() in error_entries:
+        return True, "error de lectura previo"
+
+    state = load_fetch_state(repo_dir)
+    if state is not None:
+        status = str(state.get("status") or "")
+        if status == "complete":
+            return False, "ya descargado"
+        return True, f"estado {status or 'desconocido'}"
+
+    # Compatibilidad con descargas anteriores a --resume: si ya hay páginas
+    # crudas y no quedó una descarga temporal, se asume que están completas.
+    if raw_has_pages(repo_dir):
+        return False, "ya descargado"
+
+    return True, "sin descarga previa"
+
+
+def staging_pages(staging_dir: Path) -> list[Path]:
+    """Lista las páginas ya guardadas en una descarga temporal."""
+    return sorted(staging_dir.glob("page_*.json"))
+
+
+def load_progress(staging_dir: Path) -> dict[str, Any] | None:
+    """Carga el cursor guardado para continuar una descarga interrumpida."""
+    try:
+        data = json.loads(
+            (staging_dir / PROGRESS_FILE_NAME).read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    page = data.get("page")
+    next_url = data.get("next_url")
+    if not isinstance(page, int) or page < 1:
+        return None
+    if not isinstance(next_url, str) or not next_url:
+        return None
+    if len(staging_pages(staging_dir)) < page:
+        return None
+    return data
+
+
+def write_progress(
+    staging_dir: Path,
+    page: int,
+    next_url: str,
+    raw_items: int,
+    pull_requests: int,
+) -> None:
+    """Guarda el cursor de la próxima página para poder reanudar."""
+    write_json_file(
+        staging_dir / PROGRESS_FILE_NAME,
+        {
+            "page": page,
+            "next_url": next_url,
+            "raw_items": raw_items,
+            "pull_requests": pull_requests,
+        },
+    )
+
+
+def clear_progress(staging_dir: Path) -> None:
+    """Elimina el cursor cuando la descarga ya no tiene una página siguiente."""
+    try:
+        (staging_dir / PROGRESS_FILE_NAME).unlink()
+    except OSError:
+        pass
+
+
 def parse_error_line(line: str) -> tuple[str, int, str] | None:
     """Lee una línea del registro de errores (formato nuevo o anterior)."""
     repo, separator, rest = line.partition(" - error al leer luego de ")
@@ -566,17 +707,32 @@ def fetch_raw_pages(
     staging_dir: Path,
     max_pages: int,
     verbose: bool,
+    *,
+    resume: bool = False,
 ) -> tuple[int, int, int, bool]:
     """Descarga las páginas crudas en staging_dir.
 
-    Devuelve (páginas guardadas, elementos crudos, pull requests, completo).
+    Con `resume=True` continúa desde el cursor guardado en `progress.json` si
+    la descarga anterior quedó interrumpida. Devuelve (páginas guardadas,
+    elementos crudos, pull requests, completo).
     """
     url = f"/repos/{repo}/issues?state=all&per_page=100"
-    page = 0
-    pages_saved = 0
+    page = len(staging_pages(staging_dir))
     raw_items = 0
     pull_requests = 0
     complete = True
+
+    if resume:
+        progress = load_progress(staging_dir)
+        if progress is not None:
+            page = int(progress["page"])
+            url = cursor_url(str(progress["next_url"]))
+            raw_items = int(progress.get("raw_items") or 0)
+            pull_requests = int(progress.get("pull_requests") or 0)
+            if verbose:
+                print(f"    reanudando desde la página {page + 1}...")
+
+    pages_saved = page
 
     while True:
         page += 1
@@ -587,12 +743,14 @@ def fetch_raw_pages(
         except Exception as exc:
             raise PageReadError(pages_saved, exc) from exc
         if data is None:
+            clear_progress(staging_dir)
             if verbose:
                 print("    sin issues o issues deshabilitados")
             break
 
         batch = data if isinstance(data, list) else []
         if not batch:
+            clear_progress(staging_dir)
             break
 
         write_json_file(staging_dir / f"page_{page:04d}.json", batch)
@@ -614,10 +772,13 @@ def fetch_raw_pages(
         next_url = next_page_url(headers)
         if max_pages and page >= max_pages:
             complete = not bool(next_url)
+            clear_progress(staging_dir)
             break
         if not next_url:
+            clear_progress(staging_dir)
             break
         url = cursor_url(next_url)
+        write_progress(staging_dir, page, url, raw_items, pull_requests)
 
     return pages_saved, raw_items, pull_requests, complete
 
@@ -629,34 +790,83 @@ def fetch_repository(
     *,
     max_pages: int,
     verbose: bool,
+    resume: bool = False,
 ) -> tuple[int, int, int, bool]:
     """Descarga un repositorio y actualiza únicamente su carpeta raw/."""
     repo_dir = repository_directory(issues_dir, repo)
     repo_dir.mkdir(parents=True, exist_ok=True)
 
-    staging_dir = repo_dir / ".raw.tmp"
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir)
-    staging_dir.mkdir(parents=True)
+    raw_dir = repo_dir / RAW_DIR_NAME
+    old_dir = repo_dir / OLD_DIR_NAME
+
+    # Si una ejecución anterior quedó a mitad del reemplazo, recuperar la
+    # carpeta vieja antes de decidir si hay algo que continuar.
+    if resume and not raw_dir.exists() and old_dir.exists():
+        old_dir.rename(raw_dir)
+
+    staging_dir = repo_dir / STAGING_DIR_NAME
+    resumed = False
+    resume_page = 0
+    if resume and staging_dir.is_dir():
+        progress = load_progress(staging_dir)
+        if progress is not None:
+            resumed = True
+            resume_page = int(progress["page"])
+            if verbose:
+                print("    continuando la descarga interrumpida...")
+
+    if not resumed:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        staging_dir.mkdir(parents=True)
+
+    def run_fetch(resume_staging: bool) -> tuple[int, int, int, bool]:
+        return fetch_raw_pages(
+            api,
+            repo,
+            staging_dir,
+            max_pages,
+            verbose,
+            resume=resume_staging,
+        )
 
     try:
-        pages, raw_items, pull_requests, complete = fetch_raw_pages(
-            api, repo, staging_dir, max_pages, verbose
-        )
-    except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        result = run_fetch(resumed)
+    except AuthenticationError:
         raise
+    except BaseException as exc:
+        # Si el cursor guardado ya no sirve y no se pudo leer ninguna página
+        # nueva, se descarta el avance parcial y se intenta desde el principio.
+        if resume and resumed and getattr(exc, "pages", None) == resume_page:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            staging_dir.mkdir(parents=True)
+            try:
+                result = run_fetch(False)
+            except AuthenticationError:
+                raise
+            except BaseException:
+                if not resume:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                raise
+        else:
+            # Sin --resume se mantiene el comportamiento anterior: descartar
+            # la descarga parcial. Con --resume se conserva para continuarla.
+            if not resume:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
 
-    raw_dir = repo_dir / RAW_DIR_NAME
-    old_dir = repo_dir / ".raw.old"
+    pages, raw_items, pull_requests, complete = result
+
+    clear_progress(staging_dir)
+
     if old_dir.exists():
-        shutil.rmtree(old_dir)
+        shutil.rmtree(old_dir, ignore_errors=True)
 
     try:
         if raw_dir.exists():
             raw_dir.rename(old_dir)
         staging_dir.rename(raw_dir)
-    except Exception:
+    except BaseException:
         if old_dir.exists() and not raw_dir.exists():
             old_dir.rename(raw_dir)
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -664,6 +874,15 @@ def fetch_repository(
     finally:
         if old_dir.exists():
             shutil.rmtree(old_dir, ignore_errors=True)
+
+    write_fetch_state(
+        repo_dir,
+        "complete" if complete else "partial",
+        pages=pages,
+        raw_items=raw_items,
+        pull_requests=pull_requests,
+        max_pages=max_pages,
+    )
 
     if verbose:
         print(
@@ -796,7 +1015,17 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
     if args.dry_run:
         for repo in selected:
             repo_dir = repository_dirs[repo]
-            print(f"{repo} -> {display_output_path(repo_dir / RAW_DIR_NAME)}/")
+            detail = ""
+            if args.resume:
+                download, reason = resume_decision(
+                    repo_dir, repo, error_entries
+                )
+                action = "descargar" if download else "omitir"
+                detail = f" [{action}: {reason}]"
+            print(
+                f"{repo} -> {display_output_path(repo_dir / RAW_DIR_NAME)}/"
+                f"{detail}"
+            )
         first_csv = csv_part_paths(issues_csv_path, 1)[0]
         print(
             f"CSV de issues -> {display_output_path(first_csv)} "
@@ -820,6 +1049,7 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
     total_items = 0
     total_prs = 0
     processed = 0
+    skipped = 0
     errors: list[tuple[str, str]] = []
     read_errors: list[tuple[str, int, str]] = []
     csv_issues = 0
@@ -830,6 +1060,18 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
             if verbose:
                 print(f"[{position}/{len(selected)}] {repo}")
 
+            if args.resume:
+                download, reason = resume_decision(
+                    repository_dirs[repo], repo, error_entries
+                )
+                if not download:
+                    skipped += 1
+                    if verbose:
+                        print(f"    omitido: {reason}")
+                    continue
+                if verbose and reason != "sin descarga previa":
+                    print(f"    {reason}")
+
             try:
                 pages, raw_items, pull_requests, _ = fetch_repository(
                     api,
@@ -837,6 +1079,7 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
                     issues_dir,
                     max_pages=args.max_pages,
                     verbose=verbose,
+                    resume=args.resume,
                 )
             except AuthenticationError:
                 raise
@@ -845,6 +1088,12 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
                 pages_read = int(getattr(exc, "pages", 0))
                 print(f"  error: {original}", file=sys.stderr)
                 errors.append((repo, str(original)))
+                write_fetch_state(
+                    repository_dirs[repo],
+                    "error",
+                    pages=pages_read,
+                    message=str(original),
+                )
                 if is_incomplete_read(original):
                     message = str(original)
                     read_errors.append((repo, pages_read, message))
@@ -885,6 +1134,8 @@ def command_fetch_issues(args: argparse.Namespace) -> int:
     if verbose:
         print()
         print(f"Repositorios procesados: {processed}")
+        if skipped:
+            print(f"Repositorios omitidos (ya descargados): {skipped}")
         print(f"Páginas crudas: {total_pages}")
         print(f"Elementos descargados: {total_items} ({total_prs} PRs)")
         print(f"Salida: {display_output_path(issues_dir)}/{{dueño}}/{{repo}}/raw/")
@@ -1043,6 +1294,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Máximo de páginas de 100 issues por repo; 0 = sin límite",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "Reanudar una ejecución cortada: omite los repositorios ya "
+            "descargados por completo, reintenta los que tienen .raw.tmp o "
+            "errores previos y continúa las páginas parciales"
+        ),
     )
     parser.add_argument(
         "--token",

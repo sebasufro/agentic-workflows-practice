@@ -44,9 +44,11 @@ Las palabras clave se pueden reemplazar por un archivo externo con `--keywords`
 
 El resultado es un CSV combinado en `filtered_issues/filtered_issues.csv`,
 dividido en partes de hasta 10.000 filas de datos (`filtered_issues_1.csv`,
-`filtered_issues_2.csv`, etc.), con las filas que coinciden y una columna
-`coincidencias` que indica por qué se incluyó cada issue. Todo se hace con datos
-locales: no se consulta la API.
+`filtered_issues_2.csv`, etc.). Por defecto usa el mismo formato compacto que el
+índice de `repo_fetch_issues.py` (`repo_owner`, `repo_name`, `id_issue`,
+`link_issue`) y agrega `salida` y `coincidencias` (por qué coincidió). Con
+`--full-csv` también incluye las columnas antiguas (`titulo`, `descripcion`,
+`etiquetas`, etc.). Todo se hace con datos locales: no se consulta la API.
 
 También puede leer los `issue_*.json` ya existentes (`--source json`) o los CSV
 históricos (`--source csv`). En modo `auto` usa primero las páginas crudas,
@@ -126,6 +128,17 @@ CANONICAL_FIELDS = (
     "salida",
     "link_issue",
 )
+
+# Formato compacto: el mismo estilo del CSV índice (dueño/repositorio/id/link),
+# más la columna de salida y coincidencias que justifica el filtro.
+COMPACT_FIELDS = [
+    "repo_owner",
+    "repo_name",
+    "id_issue",
+    "link_issue",
+    "salida",
+    "coincidencias",
+]
 
 ISSUE_INDEX_FIELDS = ("repo_owner", "repo_name", "id_issue", "link_issue")
 
@@ -480,6 +493,39 @@ def repository_directory(path: Path) -> Path:
     return path.parent
 
 
+def repository_identity(
+    path: Path,
+    link: str = "",
+    metadata_cache: dict[Path, dict[str, str]] | None = None,
+) -> tuple[str, str]:
+    """Intenta inferir (dueño, repositorio) desde el link, metadata o la ruta."""
+    cache = {} if metadata_cache is None else metadata_cache
+    link_match = re.search(r"github\.com/([^/]+)/([^/]+)/", link)
+    if link_match:
+        return link_match.group(1), link_match.group(2)
+
+    directory = repository_directory(path)
+    metadata = load_metadata(directory, cache)
+    owner = (metadata.get("owner") or "").strip()
+    name = (metadata.get("name") or "").strip()
+    if owner and name:
+        return owner, name
+
+    repo_dir = directory
+    if repo_dir.name in {RAW_DIR_NAME, ISSUES_DIR_NAME}:
+        repo_dir = repo_dir.parent
+
+    if "__" in repo_dir.name:
+        owner, _, name = repo_dir.name.partition("__")
+        return owner, name
+
+    # issues/{dueño}/{repo}/... o filtered_issues/{dueño}/{repo}/...
+    if repo_dir.parent != repo_dir and repo_dir.parent.parent != repo_dir.parent:
+        return repo_dir.parent.name, repo_dir.name
+
+    return "", ""
+
+
 def write_json_file(path: Path, data: Any) -> None:
     """Escribe JSON de forma atómica para no dejar archivos a medio escribir."""
     temp_path = path.with_name(path.name + ".tmp")
@@ -664,13 +710,16 @@ def json_issue_row(
         link = f"https://github.com/{owner}/{name}/issues/{number}"
 
     return {
+        "repo_owner": owner,
+        "repo_name": name,
         "nombre_repositorio": name,
         "dueño_repositorio": owner,
+        "id_issue": "" if number is None else str(number),
+        "link_issue": link,
         "titulo": issue.get("title") or "",
         "descripcion": issue.get("body") or "",
         "etiquetas": issue_labels(issue),
         "salida": issue.get("state") or "",
-        "link_issue": link,
     }
 
 
@@ -688,15 +737,19 @@ def add_field(fields: list[str], field: str) -> None:
         fields.append(field)
 
 
-def output_fields(fields: list[str]) -> list[str]:
-    """Ordena las columnas conocidas y deja `coincidencias` al final."""
+def output_fields(fields: list[str], *, compact: bool = True) -> list[str]:
+    """Ordena las columnas de salida."""
+    if compact:
+        return list(COMPACT_FIELDS)
+
     ordered = [field for field in CANONICAL_FIELDS if field in fields]
     ordered.extend(
         field
         for field in fields
-        if field not in ordered and field != "coincidencias"
+        if field not in ordered and field not in {"coincidencias", "repo_owner", "repo_name"}
     )
-    ordered.append("coincidencias")
+    for field in ("repo_owner", "repo_name", "coincidencias"):
+        ordered.append(field)
     return ordered
 
 
@@ -705,19 +758,39 @@ def add_match(
     matches: list[str],
     matches_rows: list[dict[str, str]],
     seen_links: dict[str, int],
+    *,
+    owner: str = "",
+    name: str = "",
 ) -> bool:
     """Agrega una coincidencia o mejora la fila duplicada ya guardada."""
     filtered = dict(row)
     filtered["coincidencias"] = "; ".join(matches)
 
-    link = (row.get("link_issue") or "").strip().lower()
-    if link and link in seen_links:
-        index = seen_links[link]
+    owner = owner or str(
+        filtered.get("repo_owner") or filtered.get("dueño_repositorio") or ""
+    ).strip()
+    name = name or str(
+        filtered.get("repo_name") or filtered.get("nombre_repositorio") or ""
+    ).strip()
+    link = str(row.get("link_issue") or "").strip()
+    if (not owner or not name) and link:
+        match = re.search(r"github\.com/([^/]+)/([^/]+)/", link)
+        if match:
+            owner = owner or match.group(1)
+            name = name or match.group(2)
+    if owner:
+        filtered["repo_owner"] = owner
+    if name:
+        filtered["repo_name"] = name
+
+    link_key = link.lower()
+    if link_key and link_key in seen_links:
+        index = seen_links[link_key]
         if row_richness(filtered) > row_richness(matches_rows[index]):
             matches_rows[index] = filtered
         return False
-    if link:
-        seen_links[link] = len(matches_rows)
+    if link_key:
+        seen_links[link_key] = len(matches_rows)
 
     matches_rows.append(filtered)
     return True
@@ -846,7 +919,17 @@ def command_filter(args: argparse.Namespace) -> int:
                 matches = match_issue(row, keywords, label_keywords)
                 if matches:
                     directory_matched += 1
-                    add_match(row, matches, matches_rows, seen_links)
+                    owner, name = repository_identity(
+                        directory, row.get("link_issue") or "", metadata_cache
+                    )
+                    add_match(
+                        row,
+                        matches,
+                        matches_rows,
+                        seen_links,
+                        owner=owner,
+                        name=name,
+                    )
                     if write_filtered and number is not None:
                         owner, name = repository_identity(
                             directory, row.get("link_issue") or "", metadata_cache
@@ -926,7 +1009,17 @@ def command_filter(args: argparse.Namespace) -> int:
                     matches = match_issue(row, keywords, label_keywords)
                     if matches:
                         directory_matched += 1
-                        add_match(row, matches, matches_rows, seen_links)
+                        owner, name = repository_identity(
+                            directory, row.get("link_issue") or "", metadata_cache
+                        )
+                        add_match(
+                            row,
+                            matches,
+                            matches_rows,
+                            seen_links,
+                            owner=owner,
+                            name=name,
+                        )
                         if write_filtered and number is not None:
                             owner, name = repository_identity(
                                 directory, row.get("link_issue") or "", metadata_cache
@@ -984,7 +1077,14 @@ def command_filter(args: argparse.Namespace) -> int:
                 matches = match_issue(row, keywords, label_keywords)
                 if matches:
                     file_matched += 1
-                    add_match(row, matches, matches_rows, seen_links)
+                    add_match(
+                        row,
+                        matches,
+                        matches_rows,
+                        seen_links,
+                        owner=(row.get("dueño_repositorio") or row.get("repo_owner") or ""),
+                        name=(row.get("nombre_repositorio") or row.get("repo_name") or ""),
+                    )
                     if write_filtered:
                         issue = issue_from_row(row)
                         if issue.get("number") is not None:
@@ -1029,7 +1129,7 @@ def command_filter(args: argparse.Namespace) -> int:
 
     csv_paths = write_csv_parts(
         output_path,
-        output_fields(fields_order),
+        output_fields(fields_order, compact=not args.full_csv),
         matches_rows,
     )
 
@@ -1081,6 +1181,15 @@ def build_parser() -> argparse.ArgumentParser:
             "hasta 10.000 filas como filtered_issues_1.csv, "
             "filtered_issues_2.csv, etc. "
             "(por defecto: filtered_issues/filtered_issues.csv)"
+        ),
+    )
+    parser.add_argument(
+        "--full-csv",
+        action="store_true",
+        help=(
+            "Incluir también las columnas antiguas (título, descripción, "
+            "etiquetas, etc.) además de repo_owner, repo_name, id_issue, "
+            "link_issue y coincidencias"
         ),
     )
     parser.add_argument(

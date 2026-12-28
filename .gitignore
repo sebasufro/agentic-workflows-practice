@@ -29,8 +29,10 @@ reports/
 issues/
 issues-json/
 filtered_issues/
+filtered_issues_parquet/
 analysis
 repo_list
+model
 
 # PyInstaller
 #   Usually these files are written by a python script from a template
